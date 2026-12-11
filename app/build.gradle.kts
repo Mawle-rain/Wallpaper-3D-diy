@@ -12,7 +12,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
-        abiFilters += "arm64-v8a"
+        abiFilters(listOf("arm64-v8a"))
     }
 
     buildTypes {
