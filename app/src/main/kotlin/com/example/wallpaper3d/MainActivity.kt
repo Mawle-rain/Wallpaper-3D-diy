@@ -256,28 +256,28 @@ class MainActivity : ComponentActivity() {
             setPadding(0, dp(20), 0, 0)
             setOnCheckedChangeListener { _, checkedId ->
                 when (checkedId) {
-                    R.id.fill_stretch -> Settings.setFillMode(prefs, Settings.FILL_STRETCH)
-                    R.id.fill_eraser -> Settings.setFillMode(prefs, Settings.FILL_ERASER)
+                    fillModeGroup.getChildAt(0).id -> Settings.setFillMode(prefs, Settings.FILL_STRETCH)
+                    fillModeGroup.getChildAt(1).id -> Settings.setFillMode(prefs, Settings.FILL_ERASER)
                 }
                 reloadPreview()
             }
         }
-        fillModeGroup.addView(
-            RadioButton(this).apply {
-                text = getString(R.string.fill_stretch)
-                textSize = 15f
-                setTextColor(Color.WHITE)
-                isChecked = Settings.fillMode(prefs) == Settings.FILL_STRETCH
-            }
-        )
-        fillModeGroup.addView(
-            RadioButton(this).apply {
-                text = getString(R.string.fill_eraser)
-                textSize = 15f
-                setTextColor(Color.WHITE)
-                isChecked = Settings.fillMode(prefs) == Settings.FILL_ERASER
-            }
-        )
+        val stretchBtn = RadioButton(this).apply {
+            text = getString(R.string.fill_stretch)
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            id = fillModeGroup.generateViewId()
+            isChecked = Settings.fillMode(prefs) == Settings.FILL_STRETCH
+        }
+        fillModeGroup.addView(stretchBtn)
+        val eraserBtn = RadioButton(this).apply {
+            text = getString(R.string.fill_eraser)
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            id = fillModeGroup.generateViewId()
+            isChecked = Settings.fillMode(prefs) == Settings.FILL_ERASER
+        }
+        fillModeGroup.addView(eraserBtn)
         content.addView(fillModeGroup)
 
         addSlider(
