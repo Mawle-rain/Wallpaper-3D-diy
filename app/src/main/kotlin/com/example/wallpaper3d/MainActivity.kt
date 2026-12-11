@@ -262,11 +262,13 @@ class MainActivity : ComponentActivity() {
                 reloadPreview()
             }
         }
+        val stretchBtnId = fillModeGroup.generateViewId()
+        val eraserBtnId = fillModeGroup.generateViewId()
         val stretchBtn = RadioButton(this).apply {
             text = getString(R.string.fill_stretch)
             textSize = 15f
             setTextColor(Color.WHITE)
-            id = fillModeGroup.generateViewId()
+            id = stretchBtnId
             isChecked = Settings.fillMode(prefs) == Settings.FILL_STRETCH
         }
         fillModeGroup.addView(stretchBtn)
@@ -274,7 +276,7 @@ class MainActivity : ComponentActivity() {
             text = getString(R.string.fill_eraser)
             textSize = 15f
             setTextColor(Color.WHITE)
-            id = fillModeGroup.generateViewId()
+            id = eraserBtnId
             isChecked = Settings.fillMode(prefs) == Settings.FILL_ERASER
         }
         fillModeGroup.addView(eraserBtn)
