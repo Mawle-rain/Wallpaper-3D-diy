@@ -31,10 +31,9 @@
     <string name="set_wallpaper">Set as wallpaper</string>
     <string name="settings_hint">Tilt the phone to look around. Near objects move more than far ones. The edge of the photo is never exposed: strength is automatically capped to the available zoom margin. Settings apply live while the wallpaper is running.</string>
     <string name="no_wallpaper_picker">No live wallpaper picker found on this device.</string>
-</resources>
 
     <string name="fill_stretch">Stretch</string>
     <string name="fill_eraser">Eraser</string>
     <string name="bg_blur_title">Background blur</string>
     <string name="bg_blur_value">Depth blur · %1$d px</string>
-
+</resources>

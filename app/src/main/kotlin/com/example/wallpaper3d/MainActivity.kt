@@ -249,6 +249,35 @@ class MainActivity : ComponentActivity() {
         }
         content.addView(invert)
 
+        // Fill mode toggle: Stretch vs Eraser
+        val fillModeGroup = RadioGroup(this).apply {
+            setPadding(0, dp(20), 0, 0)
+            setOnCheckedChangeListener { _, checkedId ->
+                when (checkedId) {
+                    R.id.fill_stretch -> Settings.setFillMode(prefs, Settings.FILL_STRETCH)
+                    R.id.fill_eraser -> Settings.setFillMode(prefs, Settings.FILL_ERASER)
+                }
+                reloadPreview()
+            }
+        }
+        fillModeGroup.addView(
+            RadioButton(this).apply {
+                text = getString(R.string.fill_stretch)
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                isChecked = Settings.fillMode(prefs) == Settings.FILL_STRETCH
+            }
+        )
+        fillModeGroup.addView(
+            RadioButton(this).apply {
+                text = getString(R.string.fill_eraser)
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                isChecked = Settings.fillMode(prefs) == Settings.FILL_ERASER
+            }
+        )
+        content.addView(fillModeGroup)
+
         addSlider(
             title = getString(R.string.smoothing_title),
             min = 0,
@@ -261,6 +290,21 @@ class MainActivity : ComponentActivity() {
             },
             onChange = { value ->
                 Settings.setDepthSmoothing(prefs, value)
+            }
+        )
+
+        addSlider(
+            title = getString(R.string.bg_blur_title),
+            min = 0,
+            max = Settings.MAX_BG_BLUR,
+            initial = Settings.bgBlur(prefs),
+            format = { value -> getString(R.string.bg_blur_value, value) },
+            onCommit = { value ->
+                Settings.setBgBlur(prefs, value)
+                reloadPreview()
+            },
+            onChange = { value ->
+                Settings.setBgBlur(prefs, value)
             }
         )
     }
