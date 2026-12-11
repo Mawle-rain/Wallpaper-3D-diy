@@ -254,11 +254,8 @@ class MainActivity : ComponentActivity() {
         // Fill mode toggle: Stretch vs Eraser
         val fillModeGroup = RadioGroup(this).apply {
             setPadding(0, dp(20), 0, 0)
+            check = if (Settings.fillMode(prefs) == Settings.FILL_STRETCH) fillModeGroup.getChildAt(0).id else fillModeGroup.getChildAt(1).id
             setOnCheckedChangeListener { _, checkedId ->
-                when (checkedId) {
-                    fillModeGroup.getChildAt(0).id -> Settings.setFillMode(prefs, Settings.FILL_STRETCH)
-                    fillModeGroup.getChildAt(1).id -> Settings.setFillMode(prefs, Settings.FILL_ERASER)
-                }
                 reloadPreview()
             }
         }
@@ -266,18 +263,15 @@ class MainActivity : ComponentActivity() {
             text = getString(R.string.fill_stretch)
             textSize = 15f
             setTextColor(Color.WHITE)
-            id = fillModeGroup.generateViewId()
-            isChecked = Settings.fillMode(prefs) == Settings.FILL_STRETCH
-            fillModeGroup.addView(stretchBtn)
         }
+        fillModeGroup.addView(stretchBtn)
         val eraserBtn = RadioButton(this).apply {
             text = getString(R.string.fill_eraser)
             textSize = 15f
             setTextColor(Color.WHITE)
-            id = fillModeGroup.generateViewId()
-            isChecked = Settings.fillMode(prefs) == Settings.FILL_ERASER
-            fillModeGroup.addView(eraserBtn)
         }
+        fillModeGroup.addView(eraserBtn)
+        content.addView(fillModeGroup)
         content.addView(fillModeGroup)
 
         addSlider(
