@@ -31,6 +31,7 @@ class GLWallpaperService : WallpaperService() {
      */
     private class WallpaperGLSurfaceView(context: Context) : GLSurfaceView(context) {
 
+        @Volatile
         private var wallpaperHolder: SurfaceHolder? = null
 
         fun attachToSurface(holder: SurfaceHolder) {
