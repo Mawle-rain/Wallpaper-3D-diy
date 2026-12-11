@@ -12,6 +12,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+        abiFilters += "arm64-v8a"
     }
 
     buildTypes {
@@ -33,4 +34,6 @@ android {
 dependencies {
     // PickVisualMedia + ComponentActivity. Version 1.10.1 targets compileSdk 35.
     implementation("androidx.activity:activity:1.10.1")
+    // Official OpenCV Android binding - arm64-v8a only (keeps APK small).
+    implementation("org.opencv:opencv:4.10.0")
 }
