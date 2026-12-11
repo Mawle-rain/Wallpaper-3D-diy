@@ -2,14 +2,15 @@ package com.example.wallpaper3d
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
+import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicReference
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.roundToInt
@@ -18,11 +19,17 @@ import kotlin.math.roundToInt
  * Draws one fullscreen quad. The photo is "cover"-cropped in the shader (never stretched),
  * and a small offset proportional to depth creates the parallax. The offset is clamped to
  * the zoom margin both in the shader and on the CPU.
+ *
+ * The same renderer is used by the wallpaper engine and by the in-app live preview. Texture
+ * reloads are prepared off the GL thread by [TextureLoader] and uploaded here on the GL
+ * thread, so a large photo never stalls the render loop.
  */
 class ParallaxRenderer(
-    private val context: Context,
+    context: Context,
     private val state: WallpaperState
 ) : GLSurfaceView.Renderer {
+
+    private val appContext = context.applicationContext
 
     private var program = 0
     private var aPosition = 0
@@ -40,6 +47,8 @@ class ParallaxRenderer(
 
     private var imageAspect = 1f
     private var viewAspect = 1f
+
+    private val pendingTextures = AtomicReference<PreparedTextures?>(null)
 
     private val quad: FloatBuffer = ByteBuffer
         .allocateDirect(QUAD.size * Float.SIZE_BYTES)
@@ -71,8 +80,22 @@ class ParallaxRenderer(
         uViewAspect = GLES20.glGetUniformLocation(program, "uViewAspect")
         uImageAspect = GLES20.glGetUniformLocation(program, "uImageAspect")
 
-        photoTexture = createPhotoTexture("photo.jpg")
-        depthTexture = createDepthTexture("depth.png")
+        val pending = pendingTextures.getAndSet(null)
+        if (pending != null) {
+            uploadPrepared(pending)
+        } else {
+            val prefs = Settings.prefs(appContext)
+            val prepared = TextureLoader.loadBlocking(
+                appContext,
+                Settings.invertDepth(prefs),
+                Settings.depthSmoothing(prefs)
+            )
+            if (prepared != null) {
+                uploadPrepared(prepared)
+            } else {
+                Log.e(TAG, "Unable to decode the initial photo/depth pair")
+            }
+        }
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -112,6 +135,43 @@ class ParallaxRenderer(
         GLES20.glDisableVertexAttribArray(aPosition)
     }
 
+    /**
+     * Must be called on the GL thread (for example via `GLSurfaceView.queueEvent`).
+     * If the GL context is not ready yet, the prepared data is kept for `onSurfaceCreated`.
+     */
+    fun applyPrepared(prepared: PreparedTextures) {
+        if (program == 0) {
+            pendingTextures.getAndSet(prepared)?.recycle()
+            return
+        }
+        uploadPrepared(prepared)
+    }
+
+    private fun uploadPrepared(prepared: PreparedTextures) {
+        try {
+            val newPhoto = createPhotoTexture(prepared.photo)
+            val newDepth = createDepthTexture(prepared.depth)
+            val newAspect = prepared.photoAspect
+
+            val oldPhoto = photoTexture
+            val oldDepth = depthTexture
+            photoTexture = newPhoto
+            depthTexture = newDepth
+            imageAspect = newAspect
+
+            if (oldPhoto != 0 || oldDepth != 0) {
+                val ids = intArrayOf(oldPhoto, oldDepth)
+                GLES20.glDeleteTextures(2, ids, 0)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Texture upload failed", e)
+        } catch (e: OutOfMemoryError) {
+            Log.e(TAG, "Texture upload ran out of memory", e)
+        } finally {
+            prepared.recycle()
+        }
+    }
+
     private fun releaseGlResources() {
         if (program != 0) {
             GLES20.glDeleteProgram(program)
@@ -125,21 +185,21 @@ class ParallaxRenderer(
         }
     }
 
-    private fun createPhotoTexture(assetName: String): Int {
-        val bitmap = decodeAssetBitmap(assetName)
-        imageAspect = bitmap.width.toFloat() / bitmap.height.toFloat()
-
-        val ids = IntArray(1)
-        GLES20.glGenTextures(1, ids, 0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
-        applyTextureParameters()
-        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-        bitmap.recycle()
-        return ids[0]
+    private fun createPhotoTexture(bitmap: Bitmap): Int {
+        val flipped = flipVertically(bitmap)
+        try {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+            applyTextureParameters()
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, flipped, 0)
+            return ids[0]
+        } finally {
+            if (flipped !== bitmap) flipped.recycle()
+        }
     }
 
-    private fun createDepthTexture(assetName: String): Int {
-        val depth = DepthMap.loadAndBlur(context, assetName)
+    private fun createDepthTexture(depth: DepthMap.Data): Int {
         val pixels = ByteArray(depth.values.size)
         for (i in depth.values.indices) {
             pixels[i] = (depth.values[i] * 255f).roundToInt().coerceIn(0, 255).toByte()
@@ -193,15 +253,10 @@ class ParallaxRenderer(
         )
     }
 
-    private fun decodeAssetBitmap(assetName: String): Bitmap {
-        val source = context.assets.open(assetName).use { BitmapFactory.decodeStream(it) }
-            ?: error("Unable to decode $assetName")
-
-        // Flip vertically so the shader's bottom-up v coordinate matches the photo.
+    private fun flipVertically(bitmap: Bitmap): Bitmap {
+        // GL texture space has v = 0 at the bottom; Bitmap rows start at the top.
         val matrix = Matrix().apply { postScale(1f, -1f) }
-        val flipped = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, false)
-        if (flipped !== source) source.recycle()
-        return flipped
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, false)
     }
 
     private fun buildProgram(vertexSource: String, fragmentSource: String): Int {
@@ -244,6 +299,8 @@ class ParallaxRenderer(
     }
 
     private companion object {
+        const val TAG = "ParallaxRenderer"
+
         // Fullscreen triangle strip: (x, y) pairs.
         val QUAD = floatArrayOf(
             -1f, -1f,

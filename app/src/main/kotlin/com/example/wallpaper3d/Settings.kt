@@ -14,6 +14,9 @@ object Settings {
     const val KEY_STRENGTH = "strength"
     const val KEY_ZOOM = "zoom"
     const val KEY_FOCUS = "focus"
+    const val KEY_INVERT_DEPTH = "invert_depth"
+    const val KEY_DEPTH_SMOOTHING = "depth_smoothing"
+    const val KEY_CONTENT_VERSION = "content_version"
 
     /** Slider value 0..100. */
     const val DEFAULT_STRENGTH = 65
@@ -22,6 +25,10 @@ object Settings {
 
     const val MIN_ZOOM = 1.0f
     const val MAX_ZOOM = 1.3f
+
+    const val DEFAULT_INVERT_DEPTH = false
+    const val DEFAULT_DEPTH_SMOOTHING = 3
+    const val MAX_DEPTH_SMOOTHING = 8
 
     /** Maximum raw shader offset factor before the safety clamp is applied. */
     const val MAX_STRENGTH_K = 0.15f
@@ -37,6 +44,44 @@ object Settings {
 
     fun focus(prefs: SharedPreferences): Float =
         prefs.getFloat(KEY_FOCUS, DEFAULT_FOCUS).coerceIn(0f, 1f)
+
+    fun invertDepth(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_INVERT_DEPTH, DEFAULT_INVERT_DEPTH)
+
+    fun depthSmoothing(prefs: SharedPreferences): Int =
+        prefs.getInt(KEY_DEPTH_SMOOTHING, DEFAULT_DEPTH_SMOOTHING)
+            .coerceIn(0, MAX_DEPTH_SMOOTHING)
+
+    fun contentVersion(prefs: SharedPreferences): Int =
+        prefs.getInt(KEY_CONTENT_VERSION, 0)
+
+    /** Bumps the counter that tells the wallpaper to reload its textures. */
+    fun bumpContentVersion(prefs: SharedPreferences) {
+        prefs.edit()
+            .putInt(KEY_CONTENT_VERSION, contentVersion(prefs) + 1)
+            .apply()
+    }
+
+    /** Saves the flag; bumps the content version when it actually changed. */
+    fun setInvertDepth(prefs: SharedPreferences, invert: Boolean): Boolean {
+        if (invertDepth(prefs) == invert) return false
+        prefs.edit()
+            .putBoolean(KEY_INVERT_DEPTH, invert)
+            .putInt(KEY_CONTENT_VERSION, contentVersion(prefs) + 1)
+            .apply()
+        return true
+    }
+
+    /** Saves the radius; bumps the content version when it actually changed. */
+    fun setDepthSmoothing(prefs: SharedPreferences, radius: Int): Boolean {
+        val clamped = radius.coerceIn(0, MAX_DEPTH_SMOOTHING)
+        if (depthSmoothing(prefs) == clamped) return false
+        prefs.edit()
+            .putInt(KEY_DEPTH_SMOOTHING, clamped)
+            .putInt(KEY_CONTENT_VERSION, contentVersion(prefs) + 1)
+            .apply()
+        return true
+    }
 
     /**
      * Maps the 0..100 strength slider to the shader's k and clamps it on the CPU:

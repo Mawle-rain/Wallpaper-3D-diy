@@ -12,6 +12,10 @@ class WallpaperState {
     @Volatile var zoom: Float = Settings.DEFAULT_ZOOM
     @Volatile var focus: Float = Settings.DEFAULT_FOCUS
 
+    @Volatile var invertDepth: Boolean = Settings.DEFAULT_INVERT_DEPTH
+    @Volatile var depthSmoothing: Int = Settings.DEFAULT_DEPTH_SMOOTHING
+    @Volatile var contentVersion: Int = 0
+
     /** Smoothed tilt, each component in [-1, 1]. */
     @Volatile var tiltX: Float = 0f
     @Volatile var tiltY: Float = 0f
@@ -20,5 +24,8 @@ class WallpaperState {
         strength = Settings.strength(prefs)
         zoom = Settings.zoom(prefs)
         focus = Settings.focus(prefs)
+        invertDepth = Settings.invertDepth(prefs)
+        depthSmoothing = Settings.depthSmoothing(prefs)
+        contentVersion = Settings.contentVersion(prefs)
     }
 }

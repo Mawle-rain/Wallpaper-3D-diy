@@ -29,3 +29,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    // PickVisualMedia + ComponentActivity. Version 1.10.1 targets compileSdk 35.
+    implementation("androidx.activity:activity:1.10.1")
+}

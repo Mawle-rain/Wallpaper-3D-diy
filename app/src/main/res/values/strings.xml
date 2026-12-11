@@ -6,12 +6,27 @@
     <string name="wallpaper_name">Wallpaper 3D</string>
     <string name="wallpaper_description">Tilt your phone to look around a 3D scene.</string>
 
+    <string name="preview_title">Live preview</string>
+    <string name="images_title">Images</string>
+    <string name="choose_photo">Choose photo</string>
+    <string name="choose_depth">Choose depth map</string>
+    <string name="photo_thumb">Photo</string>
+    <string name="depth_thumb">Depth</string>
+    <string name="reset_images">Reset to default</string>
+    <string name="invert_depth">Invert depth (darker = nearer)</string>
+
     <string name="strength_title">Strength</string>
     <string name="zoom_title">Zoom</string>
     <string name="focus_title">Focus</string>
+    <string name="smoothing_title">Depth smoothing</string>
     <string name="strength_value">Strength · %1$d%%</string>
     <string name="zoom_value">Zoom · %1$.2f×</string>
     <string name="focus_value">Focus · %1$.2f</string>
+    <string name="smoothing_value">Depth smoothing · %1$d px</string>
+
+    <string name="aspect_warning">Photo and depth map aspect ratios differ by more than 2%. The scene may look stretched or misaligned.</string>
+    <string name="import_failed">Couldn\'t read that image. The previous one was kept.</string>
+    <string name="reset_done">Using the bundled photo and depth map.</string>
 
     <string name="set_wallpaper">Set as wallpaper</string>
     <string name="settings_hint">Tilt the phone to look around. Near objects move more than far ones. The edge of the photo is never exposed: strength is automatically capped to the available zoom margin. Settings apply live while the wallpaper is running.</string>

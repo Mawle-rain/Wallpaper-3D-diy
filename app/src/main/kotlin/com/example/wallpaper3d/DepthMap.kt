@@ -2,23 +2,24 @@ package com.example.wallpaper3d
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import kotlin.math.max
-import kotlin.math.roundToInt
 
 /**
- * Loads the depth map from assets, keeps only the red channel (Depth Anything V2 uses
- * brighter = nearer) and runs a small separable box blur. Two box passes approximate a
- * Gaussian and soften the tearing that a hard depth edge would produce.
+ * Loads the depth map, keeps only the red channel (Depth Anything V2 uses brighter =
+ * nearer) and runs a small separable box blur. Two box passes approximate a Gaussian and
+ * soften the tearing that a hard depth edge would produce.
  */
 object DepthMap {
 
     class Data(val width: Int, val height: Int, val values: FloatArray)
 
-    fun loadAndBlur(context: Context, assetName: String): Data {
-        val original = context.assets.open(assetName).use { BitmapFactory.decodeStream(it) }
-            ?: error("Unable to decode $assetName")
+    /**
+     * @param invert treat darker pixels as nearer instead of brighter ones.
+     * @param smoothingRadius blur radius in depth-map pixels, 0..[Settings.MAX_DEPTH_SMOOTHING].
+     */
+    fun load(context: Context, invert: Boolean, smoothingRadius: Int): Data? {
+        val original = ImageStore.decodeDepthBitmap(context, ImageStore.MAX_LOAD_DEPTH)
+            ?: return null
 
         // GL texture space has v = 0 at the bottom; Bitmap rows start at the top.
         val bitmap = flipVertically(original)
@@ -32,11 +33,11 @@ object DepthMap {
 
         val depth = FloatArray(width * height)
         for (i in pixels.indices) {
-            depth[i] = ((pixels[i] ushr 16) and 0xFF) / 255f
+            val value = ((pixels[i] ushr 16) and 0xFF) / 255f
+            depth[i] = if (invert) 1f - value else value
         }
 
-        // ~3 px radius at 512 px reference width, scaled to the actual depth map size.
-        val radius = max(1, (3f * width / 512f).roundToInt())
+        val radius = smoothingRadius.coerceIn(0, Settings.MAX_DEPTH_SMOOTHING)
         return Data(width, height, boxBlur(depth, width, height, radius, passes = 2))
     }
 
