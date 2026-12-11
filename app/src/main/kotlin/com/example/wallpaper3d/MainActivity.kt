@@ -443,6 +443,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun importImage(isPhoto: Boolean, uri: Uri) {
+        if (ioExecutor.isShutdown) return
         setImageButtonsEnabled(false)
         val appContext = applicationContext
 

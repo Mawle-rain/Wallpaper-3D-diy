@@ -27,7 +27,8 @@ object Settings {
     const val MAX_ZOOM = 1.3f
 
     const val DEFAULT_INVERT_DEPTH = false
-    const val DEFAULT_DEPTH_SMOOTHING = 3
+    // Matches the radius Stage 1 used for the bundled 735 px wide depth map.
+    const val DEFAULT_DEPTH_SMOOTHING = 4
     const val MAX_DEPTH_SMOOTHING = 8
 
     /** Maximum raw shader offset factor before the safety clamp is applied. */
