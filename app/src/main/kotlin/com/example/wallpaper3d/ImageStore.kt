@@ -29,6 +29,7 @@ object ImageStore {
 
     private const val PHOTO_FILE = "photo.jpg"
     private const val DEPTH_FILE = "depth.png"
+    private const val BG_FILE = "bg.png"
 
     const val MAX_IMPORT_PHOTO = 2048
     const val MAX_IMPORT_DEPTH = 1024
@@ -43,6 +44,8 @@ object ImageStore {
 
     fun depthFile(context: Context): File = File(context.filesDir, DEPTH_FILE)
 
+    fun bgFile(context: Context): File = File(context.filesDir, BG_FILE)
+
     fun hasCustomPhoto(context: Context): Boolean = photoFile(context).isFile
 
     fun hasCustomDepth(context: Context): Boolean = depthFile(context).isFile
@@ -51,8 +54,10 @@ object ImageStore {
     fun reset(context: Context) {
         photoFile(context).delete()
         depthFile(context).delete()
+        bgFile(context).delete()
         File(context.filesDir, "$PHOTO_FILE.tmp").delete()
         File(context.filesDir, "$DEPTH_FILE.tmp").delete()
+        File(context.filesDir, "$BG_FILE.tmp").delete()
     }
 
     /**
@@ -73,7 +78,7 @@ object ImageStore {
             } finally {
                 bitmap.recycle()
             }
-            replace(temp, photoFile(context))
+            replaceFile(temp, photoFile(context))
         } catch (e: Exception) {
             false
         } catch (e: OutOfMemoryError) {
@@ -98,7 +103,7 @@ object ImageStore {
             } finally {
                 bitmap.recycle()
             }
-            replace(temp, depthFile(context))
+            replaceFile(temp, depthFile(context))
         } catch (e: Exception) {
             false
         } catch (e: OutOfMemoryError) {
@@ -127,6 +132,13 @@ object ImageStore {
             decodeFile(file, maxSide, applyExif = true)?.let { return it }
         }
         return decodeAsset(context, ASSET_DEPTH, maxSide)
+    }
+
+    /** The precomputed diffusion background. Generated files carry no EXIF. */
+    fun decodeBackgroundBitmap(context: Context, maxSide: Int): Bitmap? {
+        val file = bgFile(context)
+        if (!file.isFile) return null
+        return decodeFile(file, maxSide, applyExif = false)
     }
 
     fun loadPhotoThumbnail(context: Context): Bitmap? =
@@ -339,7 +351,7 @@ object ImageStore {
     }
 
     /** Moves the finished temp file over the target, keeping the old file on failure. */
-    private fun replace(temp: File, target: File): Boolean {
+    internal fun replaceFile(temp: File, target: File): Boolean {
         if (!temp.isFile || temp.length() == 0L) return false
         if (temp.renameTo(target)) return true
 

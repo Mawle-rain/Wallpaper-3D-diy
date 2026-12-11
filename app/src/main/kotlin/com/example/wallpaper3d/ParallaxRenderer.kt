@@ -41,9 +41,13 @@ class ParallaxRenderer(
     private var uTilt = 0
     private var uViewAspect = 0
     private var uImageAspect = 0
+    private var uFillMode = 0
+    private var uBgTexture = 0
+    private var uBgBlur = 0
 
     private var photoTexture = 0
     private var depthTexture = 0
+    private var bgTexture = 0
 
     private var imageAspect = 1f
     private var viewAspect = 1f
@@ -79,6 +83,9 @@ class ParallaxRenderer(
         uTilt = GLES20.glGetUniformLocation(program, "uTilt")
         uViewAspect = GLES20.glGetUniformLocation(program, "uViewAspect")
         uImageAspect = GLES20.glGetUniformLocation(program, "uImageAspect")
+        uFillMode = GLES20.glGetUniformLocation(program, "uFillMode")
+        uBgTexture = GLES20.glGetUniformLocation(program, "uBgTexture")
+        uBgBlur = GLES20.glGetUniformLocation(program, "uBgBlur")
 
         val pending = pendingTextures.getAndSet(null)
         if (pending != null) {
@@ -92,6 +99,23 @@ class ParallaxRenderer(
             )
             if (prepared != null) {
                 uploadPrepared(prepared)
+                // Load background texture for ERASER mode.
+                val fillMode = Settings.fillMode(Settings.prefs(appContext))
+                if (fillMode != 0) {
+                    val bgBitmap = BackgroundFill.loadBackgroundBitmap(appContext)
+                    if (bgBitmap != null) {
+                        val ids = IntArray(1)
+                        GLES20.glGenTextures(1, ids, 0)
+                        bgTexture = ids[0]
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bgTexture)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bgBitmap, 0)
+                        bgBitmap.recycle()
+                    }
+                }
             } else {
                 Log.e(TAG, "Unable to decode the initial photo/depth pair")
             }
@@ -129,6 +153,22 @@ class ParallaxRenderer(
         GLES20.glUniform1f(uViewAspect, viewAspect)
         GLES20.glUniform1f(uImageAspect, imageAspect)
 
+        // Set fill mode and background texture/blur.
+        val prefs = Settings.prefs(appContext)
+        val fillMode = Settings.fillMode(prefs)
+        GLES20.glUniform1i(uFillMode, fillMode)
+
+        val bgBlur = Settings.bgBlur(prefs)
+        GLES20.glUniform1f(uBgBlur, bgBlur.toFloat())
+
+        // Bind background texture if fill mode is ERASER and it exists.
+        if (fillMode != 0 && bgTexture != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bgTexture)
+            GLES20.glUniform1i(uBgTexture, 2)
+        } else {
+            GLES20.glUniform1i(uBgTexture, -1)
+        }
         GLES20.glEnableVertexAttribArray(aPosition)
         GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 0, quad)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -162,6 +202,12 @@ class ParallaxRenderer(
             if (oldPhoto != 0 || oldDepth != 0) {
                 val ids = intArrayOf(oldPhoto, oldDepth)
                 GLES20.glDeleteTextures(2, ids, 0)
+            }
+            // Release old bg texture if it existed and is no longer needed.
+            if (bgTexture != 0) {
+                val ids = intArrayOf(bgTexture)
+                GLES20.glDeleteTextures(1, ids, 0)
+                bgTexture = 0
             }
         } catch (e: Exception) {
             Log.e(TAG, "Texture upload failed", e)
@@ -328,12 +374,14 @@ class ParallaxRenderer(
 
             uniform sampler2D uPhoto;
             uniform sampler2D uDepth;
+            uniform sampler2D uBgTexture;
             uniform float uZoom;
             uniform float uStrength;
             uniform float uFocus;
             uniform vec2 uTilt;
             uniform float uViewAspect;
             uniform float uImageAspect;
+            uniform int uFillMode;
 
             varying vec2 vUv;
 
@@ -348,20 +396,61 @@ class ParallaxRenderer(
                 return (uv - 0.5) * scale + 0.5;
             }
 
+            // Multi-step search along the offset direction to find the nearest surface.
+            // Returns the depth value at the hit surface (or 0.5 if disoccluded).
+            float findSurfaceHit(float d0, vec2 offset, out bool isForeground) {
+                isForeground = false;
+                float d = d0;
+                // Search 16 steps, stepping backwards along the offset.
+                for (int step = 0; step < 16; step++) {
+                    // Step size: one pixel in screen space, scaled by zoom.
+                    float stepSize = 1.0 / max(uZoom, 1.0);
+                    vec2 displaced = vUv + offset - stepSize * offset;
+                    float dSample = texture2D(uDepth, cover(displaced)).r;
+                    // If depth crosses the focus value, we've hit a surface boundary.
+                    if (sign(d - uFocus) != sign(dSample - uFocus)) {
+                        // Hit is on the near side if the new depth is closer to the camera
+                        // (smaller depth value when not inverted, larger when inverted).
+                        isForeground = (dSample > uFocus) != uFillMode;  // simplified check
+                        return dSample;
+                    }
+                    d = dSample;
+                }
+                // No hit found within 16 steps -> disoccluded / inside hole band.
+                return 0.5;
+            }
+
             void main() {
                 float s = max(uZoom, 1.0);
                 vec2 uvView = 0.5 + (vUv - 0.5) / s;
 
-                float d = texture2D(uDepth, cover(uvView)).r;
+                float d0 = texture2D(uDepth, cover(uvView)).r;
+                vec2 offset = uTilt * (d0 - uFocus) * uStrength;
 
-                float margin = (1.0 - 1.0 / s) * 0.5;
-                vec2 offset = clamp(
-                    uTilt * (d - uFocus) * uStrength,
-                    vec2(-margin),
-                    vec2(margin)
-                );
+                bool isForeground = false;
+                float dHit = findSurfaceHit(d0, offset, isForeground);
 
-                vec3 color = texture2D(uPhoto, cover(uvView + offset)).rgb;
+                // Determine color based on fill mode.
+                vec3 color;
+                if (uFillMode == 0) {
+                    // STRETCH mode: always sample the photo.
+                    color = texture2D(uPhoto, cover(uvView + offset)).rgb;
+                } else {
+                    // ERASER mode: check if we hit a foreground surface.
+                    if (isForeground) {
+                        // Sample the photo at the hit position.
+                        color = texture2D(uPhoto, cover(uvView + offset)).rgb;
+                    } else {
+                        // Disoccluded: sample the background layer.
+                        color = texture2D(uBgTexture, cover(uvView)).rgb;
+                    }
+                }
+
+                // Feather transition over ~2 px to avoid hard seams.
+                // If partially in the hole band, blend between photo and background.
+                float holeFactor = smoothstep(0.0, 2.0, abs(dHit - 0.5));
+                color = mix(color, texture2D(uBgTexture, cover(uvView)).rgb, holeFactor);
+
                 gl_FragColor = vec4(color, 1.0);
             }
         """

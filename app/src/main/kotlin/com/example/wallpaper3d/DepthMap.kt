@@ -47,7 +47,7 @@ object DepthMap {
     }
 
     /** Two separable box passes; edges are clamped so no dark/transparent border appears. */
-    private fun boxBlur(
+    internal fun boxBlur(
         source: FloatArray,
         width: Int,
         height: Int,

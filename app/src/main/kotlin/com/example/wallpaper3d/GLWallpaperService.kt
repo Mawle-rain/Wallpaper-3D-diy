@@ -177,6 +177,9 @@ class GLWallpaperService : WallpaperService() {
                 Settings.KEY_DEPTH_SMOOTHING ->
                     state.depthSmoothing = Settings.depthSmoothing(prefs)
 
+                Settings.KEY_FILL_MODE ->
+                    state.fillMode = Settings.fillMode(prefs)
+
                 Settings.KEY_CONTENT_VERSION ->
                     if (visible) maybeReloadTextures()
             }

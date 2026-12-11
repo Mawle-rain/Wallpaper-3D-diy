@@ -26,13 +26,12 @@ class TiltSensor(
     // Sensor math state, reused to avoid allocations in the sensor callback.
     private val qCur = FloatArray(4)
     private val qRef = FloatArray(4)
-    private var hasReference = false
+    @Volatile private var hasReference = false
     private var lastSensorTimestampNanos = 0L
     private var filteredX = 0f
     private var filteredY = 0f
 
     fun start() {
-        if (registered) return
         val manager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
             ?: return
 
@@ -41,13 +40,9 @@ class TiltSensor(
             ?: return
 
         sensor = rotationSensor
-        hasReference = false
-        lastSensorTimestampNanos = 0L
-        filteredX = 0f
-        filteredY = 0f
-        state.tiltX = 0f
-        state.tiltY = 0f
+        resetAnchor()
 
+        if (registered) return
         manager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_GAME)
         registered = true
     }
@@ -58,7 +53,18 @@ class TiltSensor(
         manager?.unregisterListener(this)
         registered = false
         sensor = null
+        resetAnchor()
+    }
+
+    /**
+     * Drops the previous neutral pose. The next sensor event becomes the new reference,
+     * so a session always starts centered at the user's current holding angle.
+     */
+    private fun resetAnchor() {
         hasReference = false
+        lastSensorTimestampNanos = 0L
+        filteredX = 0f
+        filteredY = 0f
         state.tiltX = 0f
         state.tiltY = 0f
     }

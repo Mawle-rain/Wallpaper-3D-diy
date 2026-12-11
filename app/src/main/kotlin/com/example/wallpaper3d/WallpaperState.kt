@@ -14,6 +14,7 @@ class WallpaperState {
 
     @Volatile var invertDepth: Boolean = Settings.DEFAULT_INVERT_DEPTH
     @Volatile var depthSmoothing: Int = Settings.DEFAULT_DEPTH_SMOOTHING
+    @Volatile var fillMode: Int = Settings.DEFAULT_FILL_MODE
     @Volatile var contentVersion: Int = 0
 
     /** Smoothed tilt, each component in [-1, 1]. */
@@ -26,6 +27,7 @@ class WallpaperState {
         focus = Settings.focus(prefs)
         invertDepth = Settings.invertDepth(prefs)
         depthSmoothing = Settings.depthSmoothing(prefs)
+        fillMode = Settings.fillMode(prefs)
         contentVersion = Settings.contentVersion(prefs)
     }
 }

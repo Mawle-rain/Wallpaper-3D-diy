@@ -17,6 +17,9 @@ object Settings {
     const val KEY_INVERT_DEPTH = "invert_depth"
     const val KEY_DEPTH_SMOOTHING = "depth_smoothing"
     const val KEY_CONTENT_VERSION = "content_version"
+    const val KEY_FILL_MODE = "fill_mode"
+    const val KEY_BG_BLUR = "bg_blur"
+    const val KEY_BG_KEY = "bg_key"
 
     /** Slider value 0..100. */
     const val DEFAULT_STRENGTH = 65
@@ -30,6 +33,12 @@ object Settings {
     // Matches the radius Stage 1 used for the bundled 735 px wide depth map.
     const val DEFAULT_DEPTH_SMOOTHING = 4
     const val MAX_DEPTH_SMOOTHING = 8
+
+    const val FILL_STRETCH = 0
+    const val FILL_ERASER = 1
+    const val DEFAULT_FILL_MODE = FILL_ERASER
+
+    const val MAX_BG_BLUR = 4
 
     /** Maximum raw shader offset factor before the safety clamp is applied. */
     const val MAX_STRENGTH_K = 0.15f
@@ -52,6 +61,29 @@ object Settings {
     fun depthSmoothing(prefs: SharedPreferences): Int =
         prefs.getInt(KEY_DEPTH_SMOOTHING, DEFAULT_DEPTH_SMOOTHING)
             .coerceIn(0, MAX_DEPTH_SMOOTHING)
+
+    fun fillMode(prefs: SharedPreferences): Int =
+        prefs.getInt(KEY_FILL_MODE, DEFAULT_FILL_MODE)
+            .let { if (it == FILL_ERASER) FILL_ERASER else FILL_STRETCH }
+
+    fun bgBlur(prefs: SharedPreferences): Int =
+        prefs.getInt(KEY_BG_BLUR, 0).coerceIn(0, MAX_BG_BLUR)
+
+    fun setFillMode(prefs: SharedPreferences, mode: Int) {
+        val clamped = if (mode == FILL_ERASER) FILL_ERASER else FILL_STRETCH
+        if (fillMode(prefs) == clamped) return
+        prefs.edit().putInt(KEY_FILL_MODE, clamped).apply()
+    }
+
+    /** The background texture is rebuilt with the new blur, so bump the version. */
+    fun setBgBlur(prefs: SharedPreferences, radius: Int) {
+        val clamped = radius.coerceIn(0, MAX_BG_BLUR)
+        if (bgBlur(prefs) == clamped) return
+        prefs.edit()
+            .putInt(KEY_BG_BLUR, clamped)
+            .putInt(KEY_CONTENT_VERSION, contentVersion(prefs) + 1)
+            .apply()
+    }
 
     fun contentVersion(prefs: SharedPreferences): Int =
         prefs.getInt(KEY_CONTENT_VERSION, 0)
