@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Wallpaper 3D</string>
+    <string name="app_subtitle">A gyro-driven parallax wallpaper built from one photo and its depth map.</string>
+
+    <string name="wallpaper_name">Wallpaper 3D</string>
+    <string name="wallpaper_description">Tilt your phone to look around a 3D scene.</string>
+
+    <string name="strength_title">Strength</string>
+    <string name="zoom_title">Zoom</string>
+    <string name="focus_title">Focus</string>
+    <string name="strength_value">Strength · %1$d%%</string>
+    <string name="zoom_value">Zoom · %1$.2f×</string>
+    <string name="focus_value">Focus · %1$.2f</string>
+
+    <string name="set_wallpaper">Set as wallpaper</string>
+    <string name="settings_hint">Tilt the phone to look around. Near objects move more than far ones. The edge of the photo is never exposed: strength is automatically capped to the available zoom margin. Settings apply live while the wallpaper is running.</string>
+    <string name="no_wallpaper_picker">No live wallpaper picker found on this device.</string>
+</resources>
