@@ -43,6 +43,10 @@ object Settings {
     /** Maximum raw shader offset factor before the safety clamp is applied. */
     const val MAX_STRENGTH_K = 0.15f
 
+    /** Whether to enable automatic recentering of the reference orientation. */
+    const val DEFAULT_RECENTERING_ENABLED = true
+    const val KEY_RECENTERING_ENABLED = "recentering_enabled"
+
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -69,10 +73,21 @@ object Settings {
     fun bgBlur(prefs: SharedPreferences): Int =
         prefs.getInt(KEY_BG_BLUR, 0).coerceIn(0, MAX_BG_BLUR)
 
+    fun recenteringEnabled(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(KEY_RECENTERING_ENABLED, DEFAULT_RECENTERING_ENABLED)
+
+    fun setRecenteredEnabled(prefs: SharedPreferences, enabled: Boolean) {
+        if (recenteringEnabled(prefs) == enabled) return
+        prefs.edit().putBoolean(KEY_RECENTERING_ENABLED, enabled).apply()
+    }
+
     fun setFillMode(prefs: SharedPreferences, mode: Int) {
         val clamped = if (mode == FILL_ERASER) FILL_ERASER else FILL_STRETCH
         if (fillMode(prefs) == clamped) return
-        prefs.edit().putInt(KEY_FILL_MODE, clamped).apply()
+        prefs.edit()
+            .putInt(KEY_FILL_MODE, clamped)
+            .putInt(KEY_CONTENT_VERSION, contentVersion(prefs) + 1)
+            .apply()
     }
 
     /** The background texture is rebuilt with the new blur, so bump the version. */

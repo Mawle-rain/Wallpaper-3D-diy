@@ -31,11 +31,11 @@ object ImageStore {
     private const val DEPTH_FILE = "depth.png"
     private const val BG_FILE = "bg.png"
 
-    const val MAX_IMPORT_PHOTO = 2048
-    const val MAX_IMPORT_DEPTH = 1024
+    const val MAX_IMPORT_PHOTO = 4096
+    const val MAX_IMPORT_DEPTH = 4096
 
-    const val MAX_LOAD_PHOTO = 2048
-    const val MAX_LOAD_DEPTH = 1024
+    const val MAX_LOAD_PHOTO = 4096
+    const val MAX_LOAD_DEPTH = 4096
 
     private const val THUMBNAIL_MAX = 256
     private const val ASPECT_TOLERANCE = 0.02f

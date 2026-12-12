@@ -1,7 +1,5 @@
 package com.example.wallpaper3d
 
-import android.app.WallpaperManager
-import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
@@ -46,6 +44,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var photoThumb: ImageView
     private lateinit var depthThumb: ImageView
     private lateinit var aspectWarning: TextView
+    private lateinit var processingStatus: TextView
     private var photoThumbBitmap: Bitmap? = null
     private var depthThumbBitmap: Bitmap? = null
 
@@ -226,6 +225,17 @@ class MainActivity : ComponentActivity() {
         }
         content.addView(aspectWarning)
 
+        // Processing status indicator
+        processingStatus = TextView(this).apply {
+            text = getString(R.string.processing_status)
+            textSize = 13f
+            setTextColor(ACCENT)
+            setLineSpacing(0f, 1.2f)
+            setPadding(0, dp(10), 0, 0)
+            visibility = View.GONE
+        }
+        content.addView(processingStatus)
+
         resetButton = styledButton(getString(R.string.reset_images), SURFACE)
         resetButton.setOnClickListener { resetImages() }
         val resetParams = LinearLayout.LayoutParams(
@@ -247,6 +257,7 @@ class MainActivity : ComponentActivity() {
         invert.setOnCheckedChangeListener { _, checked ->
             if (Settings.setInvertDepth(prefs, checked)) {
                 reloadPreview()
+                maybeRebuildBackground()
             }
         }
         content.addView(invert)
@@ -257,7 +268,17 @@ class MainActivity : ComponentActivity() {
             setOnCheckedChangeListener { _, checkedId ->
                 when (checkedId) {
                     fillModeGroup.getChildAt(0).id -> Settings.setFillMode(prefs, Settings.FILL_STRETCH)
-                    fillModeGroup.getChildAt(1).id -> Settings.setFillMode(prefs, Settings.FILL_ERASER)
+                    fillModeGroup.getChildAt(1).id -> {
+                        Settings.setFillMode(prefs, Settings.FILL_ERASER)
+                        // Trigger background fill build for ERASER mode
+                        showProcessingStatus(true)
+                        BackgroundFill.requestBuild(this@MainActivity) { success ->
+                            runOnUiThread {
+                                showProcessingStatus(false)
+                                if (success) reloadPreview()
+                            }
+                        }
+                    }
                 }
                 reloadPreview()
             }
@@ -287,6 +308,7 @@ class MainActivity : ComponentActivity() {
             onCommit = { value ->
                 Settings.setDepthSmoothing(prefs, value)
                 reloadPreview()
+                maybeRebuildBackground()
             },
             onChange = { value ->
                 Settings.setDepthSmoothing(prefs, value)
@@ -302,11 +324,26 @@ class MainActivity : ComponentActivity() {
             onCommit = { value ->
                 Settings.setBgBlur(prefs, value)
                 reloadPreview()
+                maybeRebuildBackground()
             },
             onChange = { value ->
                 Settings.setBgBlur(prefs, value)
             }
         )
+
+        // Recentering toggle
+        val recenterSwitch = Switch(this).apply {
+            text = getString(R.string.recentering_title)
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            isChecked = Settings.recenteringEnabled(prefs)
+            setPadding(0, dp(20), 0, 0)
+        }
+        recenterSwitch.setOnCheckedChangeListener { _, checked ->
+            Settings.setRecenteredEnabled(prefs, checked)
+            previewState.recenteringEnabled = checked
+        }
+        content.addView(recenterSwitch)
     }
 
     private fun addSliders() {
@@ -394,7 +431,10 @@ class MainActivity : ComponentActivity() {
     private fun addWallpaperButton() {
         val button = styledButton(getString(R.string.set_wallpaper), ACCENT)
         button.textSize = 16f
-        button.setOnClickListener { openLiveWallpaperPicker() }
+        button.setOnClickListener {
+            val intent = Intent(this, PreviewActivity::class.java)
+            startActivity(intent)
+        }
 
         val params = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -533,24 +573,18 @@ class MainActivity : ComponentActivity() {
         resetButton.isEnabled = enabled
     }
 
-    private fun openLiveWallpaperPicker() {
-        val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
-            putExtra(
-                WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
-                ComponentName(this@MainActivity, GLWallpaperService::class.java)
-            )
-        }
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            try {
-                startActivity(Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER))
-            } catch (fallbackError: Exception) {
-                Toast.makeText(
-                    this,
-                    getString(R.string.no_wallpaper_picker),
-                    Toast.LENGTH_LONG
-                ).show()
+    private fun showProcessingStatus(show: Boolean) {
+        processingStatus.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun maybeRebuildBackground() {
+        if (Settings.fillMode(prefs) == Settings.FILL_ERASER) {
+            showProcessingStatus(true)
+            BackgroundFill.requestBuild(this) { success ->
+                runOnUiThread {
+                    showProcessingStatus(false)
+                    if (success) reloadPreview()
+                }
             }
         }
     }

@@ -105,8 +105,11 @@ class TiltSensor(
 
         // Re-center slowly (time constant ~3 s) so holding the phone at a new angle
         // settles the image back to neutral instead of staying permanently shifted.
-        val recenter = (1.0 - exp(-dt / RECENTER_TAU_SECONDS)).toFloat()
-        nlerp(qRef, qCur, recenter)
+        // Only recenter if enabled in settings.
+        if (state.recenteringEnabled) {
+            val recenter = (1.0 - exp(-dt / RECENTER_TAU_SECONDS)).toFloat()
+            nlerp(qRef, qCur, recenter)
+        }
 
         // Relative rotation expressed in device coordinates: qRel = qRef^-1 * qCur.
         val aw = qRef[0]

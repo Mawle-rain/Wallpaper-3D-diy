@@ -180,6 +180,9 @@ class GLWallpaperService : WallpaperService() {
                 Settings.KEY_FILL_MODE ->
                     state.fillMode = Settings.fillMode(prefs)
 
+                Settings.KEY_RECENTERING_ENABLED ->
+                    state.recenteringEnabled = Settings.recenteringEnabled(prefs)
+
                 Settings.KEY_CONTENT_VERSION ->
                     if (visible) maybeReloadTextures()
             }

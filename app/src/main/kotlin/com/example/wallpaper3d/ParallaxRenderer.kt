@@ -99,23 +99,6 @@ class ParallaxRenderer(
             )
             if (prepared != null) {
                 uploadPrepared(prepared)
-                // Load background texture for ERASER mode.
-                val fillMode = Settings.fillMode(Settings.prefs(appContext))
-                if (fillMode != 0) {
-                    val bgBitmap = BackgroundFill.loadBackgroundBitmap(appContext)
-                    if (bgBitmap != null) {
-                        val ids = IntArray(1)
-                        GLES20.glGenTextures(1, ids, 0)
-                        bgTexture = ids[0]
-                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bgTexture)
-                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bgBitmap, 0)
-                        bgBitmap.recycle()
-                    }
-                }
             } else {
                 Log.e(TAG, "Unable to decode the initial photo/depth pair")
             }
@@ -215,6 +198,29 @@ class ParallaxRenderer(
             Log.e(TAG, "Texture upload ran out of memory", e)
         } finally {
             prepared.recycle()
+        }
+        // Reload background texture if in ERASER mode.
+        reloadBackgroundTextureIfNeeded()
+    }
+
+    /** Loads the background texture for ERASER fill mode. Must be called on GL thread. */
+    private fun reloadBackgroundTextureIfNeeded() {
+        val prefs = Settings.prefs(appContext)
+        val fillMode = Settings.fillMode(prefs)
+        if (fillMode == 0) return // STRETCH mode doesn't need background
+
+        val bgBitmap = BackgroundFill.loadBackgroundBitmap(appContext)
+        if (bgBitmap != null) {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            bgTexture = ids[0]
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bgTexture)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bgBitmap, 0)
+            bgBitmap.recycle()
         }
     }
 

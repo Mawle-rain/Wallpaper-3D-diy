@@ -36,4 +36,13 @@
     <string name="fill_eraser">Eraser</string>
     <string name="bg_blur_title">Background blur</string>
     <string name="bg_blur_value">Depth blur · %1$d px</string>
+
+    <string name="recentering_title">Auto-recenter (hold to settle)</string>
+
+    <string name="close_preview">Close preview</string>
+    <string name="apply_wallpaper">Apply Wallpaper</string>
+    <string name="processing_preview">Processing preview…</string>
+    <string name="preview_hint">Tilt your phone to explore the 3D effect. When satisfied, tap Apply Wallpaper.</string>
+
+    <string name="processing_status">Building background reconstruction…</string>
 </resources>

@@ -46,7 +46,7 @@ object TextureLoader {
         executor.execute {
             if (latestVersion.get() != version) return@execute
 
-            val prepared = loadBlocking(appContext, invert, smoothing)
+            val prepared = loadBlockingWithFallback(appContext, invert, smoothing)
             if (prepared == null) return@execute
 
             if (latestVersion.get() != version) {
@@ -66,25 +66,43 @@ object TextureLoader {
 
     /** Blocking decode used for the very first surface creation. */
     fun loadBlocking(context: Context, invert: Boolean, smoothing: Int): PreparedTextures? {
+        return loadBlockingWithFallback(context, invert, smoothing)
+    }
+
+    /**
+     * Attempts to load at full resolution, falling back to lower resolutions on OOM.
+     * Returns the highest resolution that succeeds.
+     */
+    private fun loadBlockingWithFallback(
+        context: Context,
+        invert: Boolean,
+        smoothing: Int
+    ): PreparedTextures? {
         var photo: Bitmap? = null
-        return try {
-            val decoded = ImageStore.decodePhotoBitmap(context, ImageStore.MAX_LOAD_PHOTO)
-                ?: return null
-            photo = decoded
-            val depth = DepthMap.load(context, invert, smoothing)
-            if (depth == null) {
-                decoded.recycle()
-                null
-            } else {
-                PreparedTextures(decoded, depth)
+        var maxSide = ImageStore.MAX_LOAD_PHOTO
+
+        // Try progressively lower resolutions on OOM
+        while (maxSide >= 512) {
+            photo = null
+            try {
+                val decoded = ImageStore.decodePhotoBitmap(context, maxSide) ?: return null
+                photo = decoded
+                val depth = DepthMap.load(context, invert, smoothing)
+                if (depth == null) {
+                    decoded.recycle()
+                    return null
+                }
+                return PreparedTextures(decoded, depth)
+            } catch (e: OutOfMemoryError) {
+                recycleQuietly(photo)
+                maxSide = maxSide / 2
+                System.gc()
+            } catch (e: Exception) {
+                recycleQuietly(photo)
+                return null
             }
-        } catch (e: Exception) {
-            recycleQuietly(photo)
-            null
-        } catch (e: OutOfMemoryError) {
-            recycleQuietly(photo)
-            null
         }
+        return null
     }
 
     private fun recycleQuietly(bitmap: Bitmap?) {

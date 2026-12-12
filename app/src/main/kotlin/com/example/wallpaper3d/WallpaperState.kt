@@ -16,6 +16,7 @@ class WallpaperState {
     @Volatile var depthSmoothing: Int = Settings.DEFAULT_DEPTH_SMOOTHING
     @Volatile var fillMode: Int = Settings.DEFAULT_FILL_MODE
     @Volatile var contentVersion: Int = 0
+    @Volatile var recenteringEnabled: Boolean = Settings.DEFAULT_RECENTERING_ENABLED
 
     /** Smoothed tilt, each component in [-1, 1]. */
     @Volatile var tiltX: Float = 0f
@@ -29,5 +30,6 @@ class WallpaperState {
         depthSmoothing = Settings.depthSmoothing(prefs)
         fillMode = Settings.fillMode(prefs)
         contentVersion = Settings.contentVersion(prefs)
+        recenteringEnabled = Settings.recenteringEnabled(prefs)
     }
 }

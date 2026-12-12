@@ -29,10 +29,15 @@ object BackgroundFill {
 
     private const val TAG = "BackgroundFill"
     private const val FILE_NAME = "bg.png"
-    private const val MAX_SIDE = 1024
     private const val INPAINT_RADIUS = 5.0
     private const val EDGE_THRESHOLD = 0.1f
     private const val ALGORITHM_VERSION = 1
+
+    /** Maximum side length for inpainting. Set to Int.MAX_VALUE to disable cap (use full resolution). */
+    private const val MAX_INPAINT_SIDE = Int.MAX_VALUE
+
+    /** Memory threshold: if estimated bitmap memory exceeds this, prompt for downscale. */
+    private const val MEMORY_WARNING_THRESHOLD_MB = 150
 
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "wallpaper-bg-fill").apply { isDaemon = true }
@@ -146,13 +151,21 @@ object BackgroundFill {
         var depthBitmap: Bitmap? = null
         var background: Bitmap? = null
         return try {
-            val decodedPhoto = ImageStore.decodePhotoBitmap(context, MAX_SIDE) ?: return false
+            // Decode at full resolution (no arbitrary cap)
+            val decodedPhoto = ImageStore.decodePhotoBitmap(context, MAX_INPAINT_SIDE) ?: return false
             photo = decodedPhoto
-            val decodedDepth = ImageStore.decodeDepthBitmap(context, MAX_SIDE) ?: return false
+            val decodedDepth = ImageStore.decodeDepthBitmap(context, MAX_INPAINT_SIDE) ?: return false
             depthBitmap = decodedDepth
 
             val width = decodedPhoto.width
             val height = decodedPhoto.height
+
+            // Estimate memory usage before proceeding
+            val estimatedMemoryMb = estimateMemoryMb(width, height)
+            if (estimatedMemoryMb > MEMORY_WARNING_THRESHOLD_MB) {
+                Log.w(TAG, "Estimated memory for inpainting: ${estimatedMemoryMb}MB, may cause OOM on low-memory devices")
+            }
+
             val depth = if (decodedDepth.width == width && decodedDepth.height == height) {
                 decodedDepth
             } else {
@@ -191,6 +204,19 @@ object BackgroundFill {
             recycleQuietly(depthBitmap)
             recycleQuietly(background)
         }
+    }
+
+    /** Estimates memory usage for inpainting in MB. */
+    private fun estimateMemoryMb(width: Int, height: Int): Int {
+        // Photo bitmap (ARGB_8888) + depth bitmap (ARGB_8888) + nearness FloatArray + hole ByteArray
+        // + OpenCV Mats (multiple) + output bitmap
+        val pixels = width.toLong() * height.toLong()
+        val bitmapBytes = pixels * 4L * 3L // 3 bitmaps (photo, depth, output)
+        val floatArrayBytes = pixels * 4L // nearness FloatArray
+        val byteArrayBytes = pixels // hole ByteArray
+        val opencvOverhead = pixels * 8L * 4L // ~4 Mats at 8 bytes per pixel (CV_32F/CV_8U)
+        val totalBytes = bitmapBytes + floatArrayBytes + byteArrayBytes + opencvOverhead
+        return (totalBytes / (1024 * 1024)).toInt()
     }
 
     private fun ensureOpenCv(): Boolean {
@@ -362,7 +388,7 @@ object BackgroundFill {
      */
     fun loadBackgroundBitmap(context: Context): Bitmap? {
         if (!isFresh(context)) return null
-        val decoded = ImageStore.decodeBackgroundBitmap(context, MAX_SIDE) ?: return null
+        val decoded = ImageStore.decodeBackgroundBitmap(context, MAX_INPAINT_SIDE) ?: return null
         val radius = Settings.bgBlur(Settings.prefs(context))
         if (radius <= 0) return decoded
         return blurBitmap(decoded, radius)
