@@ -232,6 +232,6 @@ class PreviewActivity : ComponentActivity() {
         (value * resources.displayMetrics.density).roundToInt()
 
     companion object {
-        const val BACKGROUND = Color.rgb(14, 17, 22)
+        val BACKGROUND = Color.rgb(14, 17, 22)
     }
 }

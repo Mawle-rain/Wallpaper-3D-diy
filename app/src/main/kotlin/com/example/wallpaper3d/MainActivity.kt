@@ -267,8 +267,8 @@ class MainActivity : ComponentActivity() {
             setPadding(0, dp(20), 0, 0)
             setOnCheckedChangeListener { _, checkedId ->
                 when (checkedId) {
-                    fillModeGroup.getChildAt(0).id -> Settings.setFillMode(prefs, Settings.FILL_STRETCH)
-                    fillModeGroup.getChildAt(1).id -> {
+                    R.id.fill_mode_stretch -> Settings.setFillMode(prefs, Settings.FILL_STRETCH)
+                    R.id.fill_mode_eraser -> {
                         Settings.setFillMode(prefs, Settings.FILL_ERASER)
                         // Trigger background fill build for ERASER mode
                         showProcessingStatus(true)
@@ -284,6 +284,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val stretchBtn = RadioButton(this).apply {
+            id = R.id.fill_mode_stretch
             text = getString(R.string.fill_stretch)
             textSize = 15f
             setTextColor(Color.WHITE)
@@ -291,6 +292,7 @@ class MainActivity : ComponentActivity() {
         }
         fillModeGroup.addView(stretchBtn)
         val eraserBtn = RadioButton(this).apply {
+            id = R.id.fill_mode_eraser
             text = getString(R.string.fill_eraser)
             textSize = 15f
             setTextColor(Color.WHITE)
