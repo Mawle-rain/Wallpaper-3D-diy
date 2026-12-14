@@ -9,8 +9,10 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioGroup
@@ -33,23 +35,38 @@ class MainActivity : ComponentActivity() {
     private var basePadding = 0
 
     private lateinit var previewView: GLSurfaceView
-    private lateinit var previewRenderer: ParallaxRenderer
+    private lateinit var previewRenderer: MeshRenderer
     private val previewState = WallpaperState()
     private lateinit var previewTilt: TiltSensor
+    private lateinit var previewOverlay: TextView
+    private lateinit var retryReconstructionButton: Button
     private var lastPreviewVersion = Int.MIN_VALUE
 
     private lateinit var photoButton: Button
     private lateinit var depthButton: Button
+    private lateinit var confirmGenerateButton: Button
     private lateinit var resetButton: Button
+    private lateinit var previewApplyButton: Button
     private lateinit var photoThumb: ImageView
     private lateinit var depthThumb: ImageView
     private lateinit var aspectWarning: TextView
+    private lateinit var inputStatusText: TextView
     private lateinit var processingStatus: TextView
     private var photoThumbBitmap: Bitmap? = null
     private var depthThumbBitmap: Bitmap? = null
 
+    private var reconstructionReady = false
+    private var sceneGenerationConfirmed = false
+    private var textureRequestPending = false
+    private var textureReloadQueued = false
+    private var surfaceNeedsLayers = false
+
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "wallpaper-import").apply { isDaemon = true }
+    }
+
+    private val reconstructionListener = BackgroundReconstruction.Listener { state, progress, info, error ->
+        onReconstructionUpdate(state, progress, info, error)
     }
 
     private val pickPhoto = registerForActivityResult(
@@ -98,6 +115,30 @@ class MainActivity : ComponentActivity() {
 
         lastPreviewVersion = Settings.contentVersion(prefs)
         refreshImages()
+
+        BackgroundReconstruction.addListener(reconstructionListener)
+        val currentKey = BackgroundReconstruction.cacheKey(this)
+        val alreadyConfirmedAndValid =
+            BackgroundReconstruction.isReady(this) &&
+                Settings.confirmedKey(prefs) == currentKey &&
+                bothInputsValid()
+        if (alreadyConfirmedAndValid) {
+            sceneGenerationConfirmed = true
+            reconstructionReady = true
+            previewOverlay.visibility = View.GONE
+            retryReconstructionButton.visibility = View.GONE
+            processingStatus.visibility = View.GONE
+            previewApplyButton.isEnabled = true
+            loadPreviewTextures()
+        } else {
+            sceneGenerationConfirmed = false
+            reconstructionReady = false
+            previewApplyButton.isEnabled = false
+            previewOverlay.text = getString(R.string.confirm_prompt)
+            previewOverlay.visibility = View.VISIBLE
+            processingStatus.visibility = View.GONE
+        }
+        updateConfirmationUi()
     }
 
     override fun onResume() {
@@ -105,7 +146,8 @@ class MainActivity : ComponentActivity() {
         previewTilt.start()
         previewView.onResume()
         if (Settings.contentVersion(prefs) != lastPreviewVersion) {
-            reloadPreview()
+            lastPreviewVersion = Settings.contentVersion(prefs)
+            if (reconstructionReady) loadPreviewTextures()
         }
     }
 
@@ -116,6 +158,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        BackgroundReconstruction.removeListener(reconstructionListener)
         ioExecutor.shutdownNow()
         photoThumbBitmap?.let { if (!it.isRecycled) it.recycle() }
         depthThumbBitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -145,23 +188,97 @@ class MainActivity : ComponentActivity() {
         content.addView(sectionTitle(getString(R.string.preview_title)))
 
         previewState.load(prefs)
-        previewRenderer = ParallaxRenderer(this, previewState)
-        previewView = GLSurfaceView(this).apply {
-            setEGLContextClientVersion(2)
+        previewRenderer = MeshRenderer(this, previewState, fitMode = true)
+        previewRenderer.setOnFirstFrame {
+            runOnUiThread { onPreviewFirstFrame() }
+        }
+        previewRenderer.setOnNeedsReload {
+            runOnUiThread {
+                if (!reconstructionReady) return@runOnUiThread
+                if (textureRequestPending) {
+                    // A load is already in flight; it will upload as soon as the new
+                    // surface accepts GL events. Avoid decoding the same layers twice.
+                    surfaceNeedsLayers = true
+                } else {
+                    loadPreviewTextures()
+                }
+            }
+        }
+        previewRenderer.setOnRenderError { message ->
+            runOnUiThread { if (reconstructionReady) showPreviewError(message) }
+        }
+
+        previewView = GLSurfaceView(this)
+        previewView.apply {
+            setEGLContextClientVersion(3) // GLES 3.0 for mesh renderer
             setEGLConfigChooser(8, 8, 8, 8, 16, 0)
             preserveEGLContextOnPause = true
             setRenderer(previewRenderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Color.TRANSPARENT)
             contentDescription = getString(R.string.preview_title)
         }
 
+        val container = FrameLayout(this)
+        container.addView(
+            previewView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // Opaque gate: the preview never shows a silent black frame. It stays covered
+        // until the reconstruction outputs are committed and the first frame rendered.
+        previewOverlay = TextView(this).apply {
+            text = getString(R.string.reconstruction_queued)
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setBackgroundColor(BACKGROUND)
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            setLineSpacing(0f, 1.3f)
+        }
+        container.addView(
+            previewOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        retryReconstructionButton = styledButton(
+            getString(R.string.reconstruction_retry),
+            ACCENT
+        ).apply {
+            visibility = View.GONE
+            setOnClickListener {
+                if (BackgroundReconstruction.isReady(this@MainActivity)) {
+                    reconstructionReady = true
+                    processingStatus.visibility = View.GONE
+                    previewOverlay.text = getString(R.string.reconstruction_loading)
+                    previewOverlay.visibility = View.VISIBLE
+                    retryReconstructionButton.visibility = View.GONE
+                    loadPreviewTextures()
+                } else {
+                    requestReconstruction(force = true)
+                }
+            }
+        }
+        container.addView(
+            retryReconstructionButton,
+            FrameLayout.LayoutParams(dp(240), dp(48)).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(18)
+            }
+        )
+
         val params = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(220)
+            dp(240)
         )
         params.topMargin = dp(10)
-        content.addView(previewView, params)
+        content.addView(container, params)
 
         previewTilt = TiltSensor(this, previewState)
     }
@@ -225,7 +342,25 @@ class MainActivity : ComponentActivity() {
         }
         content.addView(aspectWarning)
 
-        // Processing status indicator
+        inputStatusText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(MUTED)
+            setLineSpacing(0f, 1.2f)
+            setPadding(0, dp(10), 0, 0)
+        }
+        content.addView(inputStatusText)
+
+        confirmGenerateButton = styledButton(getString(R.string.confirm_generate), ACCENT).apply {
+            isEnabled = false
+            setOnClickListener { onConfirmAndGenerate() }
+        }
+        val confirmParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(50)
+        )
+        confirmParams.topMargin = dp(10)
+        content.addView(confirmGenerateButton, confirmParams)
+
         processingStatus = TextView(this).apply {
             text = getString(R.string.processing_status)
             textSize = 13f
@@ -256,31 +391,28 @@ class MainActivity : ComponentActivity() {
         }
         invert.setOnCheckedChangeListener { _, checked ->
             if (Settings.setInvertDepth(prefs, checked)) {
-                reloadPreview()
-                maybeRebuildBackground()
+                previewState.invertDepth = checked
+                if (sceneGenerationConfirmed && bothInputsValid()) {
+                    Settings.setConfirmedKey(prefs, BackgroundReconstruction.cacheKey(this))
+                    requestReconstruction()
+                } else {
+                    invalidateConfirmation()
+                }
             }
         }
         content.addView(invert)
 
-        // Fill mode toggle: Stretch vs Eraser
+        // Fill mode toggle: Stretch vs Eraser (reconstructed background layers).
         val fillModeGroup = RadioGroup(this).apply {
             setPadding(0, dp(20), 0, 0)
             setOnCheckedChangeListener { _, checkedId ->
-                when (checkedId) {
-                    R.id.fill_mode_stretch -> Settings.setFillMode(prefs, Settings.FILL_STRETCH)
-                    R.id.fill_mode_eraser -> {
-                        Settings.setFillMode(prefs, Settings.FILL_ERASER)
-                        // Trigger background fill build for ERASER mode
-                        showProcessingStatus(true)
-                        BackgroundFill.requestBuild(this@MainActivity) { success ->
-                            runOnUiThread {
-                                showProcessingStatus(false)
-                                if (success) reloadPreview()
-                            }
-                        }
-                    }
+                val mode = if (checkedId == R.id.fill_mode_stretch) {
+                    Settings.FILL_STRETCH
+                } else {
+                    Settings.FILL_ERASER
                 }
-                reloadPreview()
+                Settings.setFillMode(prefs, mode)
+                previewState.fillMode = mode
             }
         }
         val stretchBtn = RadioButton(this).apply {
@@ -308,12 +440,17 @@ class MainActivity : ComponentActivity() {
             initial = Settings.depthSmoothing(prefs),
             format = { value -> getString(R.string.smoothing_value, value) },
             onCommit = { value ->
-                Settings.setDepthSmoothing(prefs, value)
-                reloadPreview()
-                maybeRebuildBackground()
+                if (Settings.setDepthSmoothing(prefs, value)) {
+                    if (sceneGenerationConfirmed && bothInputsValid()) {
+                        Settings.setConfirmedKey(prefs, BackgroundReconstruction.cacheKey(this))
+                        requestReconstruction()
+                    } else {
+                        invalidateConfirmation()
+                    }
+                }
             },
             onChange = { value ->
-                Settings.setDepthSmoothing(prefs, value)
+                previewState.depthSmoothing = value
             }
         )
 
@@ -325,12 +462,9 @@ class MainActivity : ComponentActivity() {
             format = { value -> getString(R.string.bg_blur_value, value) },
             onCommit = { value ->
                 Settings.setBgBlur(prefs, value)
-                reloadPreview()
-                maybeRebuildBackground()
+                if (reconstructionReady) loadPreviewTextures()
             },
-            onChange = { value ->
-                Settings.setBgBlur(prefs, value)
-            }
+            onChange = { }
         )
 
         // Recentering toggle
@@ -362,13 +496,28 @@ class MainActivity : ComponentActivity() {
         )
 
         addSlider(
+            title = getString(R.string.rotation_strength_title),
+            min = 0,
+            max = 100,
+            initial = Settings.rotationStrength(prefs),
+            format = { value -> getString(R.string.rotation_strength_value, value) },
+            onChange = { value ->
+                prefs.edit().putInt(Settings.KEY_ROTATION_STRENGTH, value).apply()
+                previewState.rotationStrength = value
+            }
+        )
+
+        addSlider(
             title = getString(R.string.zoom_title),
             min = 100,
             max = 130,
             initial = (Settings.zoom(prefs) * 100f).roundToInt().coerceIn(100, 130),
             format = { value -> getString(R.string.zoom_value, value / 100f) },
-            onChange = { value ->
+            onCommit = { value ->
                 prefs.edit().putFloat(Settings.KEY_ZOOM, value / 100f).apply()
+            },
+            onChange = { value ->
+                // Zoom only changes the shader clamp, never the reconstructed layers.
                 previewState.zoom = value / 100f
             }
         )
@@ -379,8 +528,17 @@ class MainActivity : ComponentActivity() {
             max = 100,
             initial = (Settings.focus(prefs) * 100f).roundToInt().coerceIn(0, 100),
             format = { value -> getString(R.string.focus_value, value / 100f) },
-            onChange = { value ->
+            onCommit = { value ->
+                // Focus also sets the foreground-mask threshold, so confirmed layers rebuild.
                 prefs.edit().putFloat(Settings.KEY_FOCUS, value / 100f).apply()
+                if (sceneGenerationConfirmed && bothInputsValid()) {
+                    Settings.setConfirmedKey(prefs, BackgroundReconstruction.cacheKey(this))
+                    requestReconstruction()
+                } else {
+                    invalidateConfirmation()
+                }
+            },
+            onChange = { value ->
                 previewState.focus = value / 100f
             }
         )
@@ -431,11 +589,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun addWallpaperButton() {
-        val button = styledButton(getString(R.string.set_wallpaper), ACCENT)
-        button.textSize = 16f
-        button.setOnClickListener {
-            val intent = Intent(this, PreviewActivity::class.java)
-            startActivity(intent)
+        previewApplyButton = styledButton(getString(R.string.preview_apply_title), ACCENT).apply {
+            textSize = 16f
+            isEnabled = false
+            setOnClickListener {
+                if (!reconstructionReady) return@setOnClickListener
+                startActivity(Intent(this@MainActivity, PreviewActivity::class.java))
+            }
         }
 
         val params = LinearLayout.LayoutParams(
@@ -443,7 +603,7 @@ class MainActivity : ComponentActivity() {
             dp(56)
         )
         params.topMargin = dp(30)
-        content.addView(button, params)
+        content.addView(previewApplyButton, params)
     }
 
     private fun addHint() {
@@ -511,20 +671,277 @@ class MainActivity : ComponentActivity() {
             if (ImageStore.aspectRatiosDiffer(this)) View.VISIBLE else View.GONE
     }
 
-    private fun reloadPreview() {
-        val version = Settings.contentVersion(prefs)
-        lastPreviewVersion = version
+    // ---------------------------------------------------------------------------------
+    // Reconstruction gate & explicit confirmation
+    // ---------------------------------------------------------------------------------
+
+    private fun hasMissingCustomInput(): Pair<Boolean, Boolean> {
+        val customPhoto = ImageStore.hasCustomPhoto(this)
+        val customDepth = ImageStore.hasCustomDepth(this)
+        return customPhoto to customDepth
+    }
+
+    private fun bothInputsPresent(): Boolean {
+        val (customPhoto, customDepth) = hasMissingCustomInput()
+        return customPhoto == customDepth
+    }
+
+    private fun bothInputsValid(): Boolean {
+        if (!bothInputsPresent()) return false
+        val pBounds = ImageStore.photoBounds(this) ?: return false
+        val dBounds = ImageStore.depthBounds(this) ?: return false
+        return pBounds.first > 0 && pBounds.second > 0 && dBounds.first > 0 && dBounds.second > 0
+    }
+
+    private fun invalidateConfirmation() {
+        BackgroundReconstruction.cancel()
+        Settings.setConfirmedKey(prefs, null)
+        sceneGenerationConfirmed = false
+        reconstructionReady = false
+        previewApplyButton.isEnabled = false
+        previewOverlay.text = getString(R.string.confirm_prompt)
+        previewOverlay.visibility = View.VISIBLE
+        retryReconstructionButton.visibility = View.GONE
+        processingStatus.visibility = View.GONE
+        updateConfirmationUi()
+    }
+
+    private fun updateConfirmationUi() {
+        val isRunning = BackgroundReconstruction.state() == BackgroundReconstruction.State.RUNNING
+        val (customPhoto, customDepth) = hasMissingCustomInput()
+        val valid = bothInputsValid()
+
+        if (isRunning) {
+            confirmGenerateButton.isEnabled = false
+            return
+        }
+
+        when {
+            customPhoto && !customDepth -> {
+                inputStatusText.text = getString(R.string.inputs_missing_depth)
+                inputStatusText.setTextColor(WARNING)
+                confirmGenerateButton.isEnabled = false
+            }
+            !customPhoto && customDepth -> {
+                inputStatusText.text = getString(R.string.inputs_missing_photo)
+                inputStatusText.setTextColor(WARNING)
+                confirmGenerateButton.isEnabled = false
+            }
+            !valid -> {
+                inputStatusText.text = getString(R.string.inputs_invalid)
+                inputStatusText.setTextColor(WARNING)
+                confirmGenerateButton.isEnabled = false
+            }
+            sceneGenerationConfirmed && reconstructionReady -> {
+                inputStatusText.text = getString(R.string.scene_ready)
+                inputStatusText.setTextColor(ACCENT)
+                confirmGenerateButton.isEnabled = false
+            }
+            else -> {
+                inputStatusText.text = getString(R.string.inputs_ready_confirm)
+                inputStatusText.setTextColor(MUTED)
+                confirmGenerateButton.isEnabled = true
+            }
+        }
+    }
+
+    private fun onConfirmAndGenerate() {
+        if (BackgroundReconstruction.state() == BackgroundReconstruction.State.RUNNING) return
+        if (!bothInputsValid()) {
+            updateConfirmationUi()
+            return
+        }
+        Settings.setConfirmedKey(prefs, BackgroundReconstruction.cacheKey(this))
+        sceneGenerationConfirmed = true
+        confirmGenerateButton.isEnabled = false
+        inputStatusText.text = getString(R.string.generating_scene_queued)
+        inputStatusText.setTextColor(MUTED)
+        requestReconstruction(force = false)
+    }
+
+    private fun requestReconstruction(force: Boolean = false) {
+        if (!sceneGenerationConfirmed || !bothInputsValid()) {
+            updateConfirmationUi()
+            return
+        }
+        reconstructionReady = false
+        previewApplyButton.isEnabled = false
+        previewOverlay.text = getString(R.string.reconstruction_queued)
+        previewOverlay.visibility = View.VISIBLE
+        retryReconstructionButton.visibility = View.GONE
+        processingStatus.text = getString(R.string.processing_status)
+        processingStatus.visibility = View.VISIBLE
+        confirmGenerateButton.isEnabled = false
+        BackgroundReconstruction.request(this, force)
+    }
+
+    private fun onReconstructionUpdate(
+        state: BackgroundReconstruction.State,
+        progress: BackgroundReconstruction.Progress?,
+        info: BackgroundReconstruction.Info?,
+        error: String?
+    ) {
+        if (isDestroyed) return
+        when (state) {
+            BackgroundReconstruction.State.RUNNING -> {
+                reconstructionReady = false
+                previewApplyButton.isEnabled = false
+                val status = if (progress != null) {
+                    getString(
+                        R.string.reconstruction_progress,
+                        progress.percent,
+                        progress.stage
+                    )
+                } else {
+                    getString(R.string.processing_status)
+                }
+                previewOverlay.text = status
+                previewOverlay.visibility = View.VISIBLE
+                retryReconstructionButton.visibility = View.GONE
+                processingStatus.text = status.replace('\n', ' ')
+                processingStatus.visibility = View.VISIBLE
+                confirmGenerateButton.isEnabled = false
+                inputStatusText.text = if (progress != null) {
+                    getString(R.string.generating_scene, progress.percent, progress.stage)
+                } else {
+                    getString(R.string.generating_scene_queued)
+                }
+                inputStatusText.setTextColor(MUTED)
+            }
+
+            BackgroundReconstruction.State.READY_FOR_PREVIEW -> {
+                if (!sceneGenerationConfirmed ||
+                    Settings.confirmedKey(prefs) != BackgroundReconstruction.cacheKey(this) ||
+                    info == null ||
+                    !BackgroundReconstruction.isReady(this)
+                ) {
+                    reconstructionReady = false
+                    previewApplyButton.isEnabled = false
+                    updateConfirmationUi()
+                    return
+                }
+                reconstructionReady = true
+                previewOverlay.text = if (info.fullResolution) {
+                    getString(
+                        R.string.reconstruction_loading_full,
+                        info.width,
+                        info.height
+                    )
+                } else {
+                    getString(
+                        R.string.reconstruction_loading_reduced,
+                        info.width,
+                        info.height
+                    )
+                }
+                previewOverlay.visibility = View.VISIBLE
+                retryReconstructionButton.visibility = View.GONE
+                processingStatus.visibility = View.GONE
+                previewApplyButton.isEnabled = true
+                updateConfirmationUi()
+                loadPreviewTextures()
+            }
+
+            BackgroundReconstruction.State.FAILED -> {
+                showPreviewError(
+                    getString(
+                        R.string.reconstruction_failed,
+                        error ?: getString(R.string.reconstruction_failed_generic)
+                    )
+                )
+                updateConfirmationUi()
+            }
+
+            BackgroundReconstruction.State.IDLE -> {
+                reconstructionReady = false
+                previewApplyButton.isEnabled = false
+                if (error != null) {
+                    showPreviewError(
+                        getString(
+                            R.string.reconstruction_failed,
+                            error
+                        )
+                    )
+                } else {
+                    previewOverlay.text = getString(R.string.confirm_prompt)
+                    previewOverlay.visibility = View.VISIBLE
+                }
+                updateConfirmationUi()
+            }
+        }
+    }
+
+    private fun showPreviewError(message: String) {
+        reconstructionReady = false
+        previewApplyButton.isEnabled = false
+        previewOverlay.text = message
+        previewOverlay.visibility = View.VISIBLE
+        retryReconstructionButton.visibility = View.VISIBLE
+        processingStatus.text = message
+        processingStatus.visibility = View.VISIBLE
+    }
+
+    private fun loadPreviewTextures() {
+        if (!reconstructionReady) return
+        if (textureRequestPending) {
+            // A load is already running; make sure the newest layers are loaded once
+            // that request finishes instead of silently dropping this update.
+            textureReloadQueued = true
+            return
+        }
+        textureRequestPending = true
+        textureReloadQueued = false
+        val expectedKey = BackgroundReconstruction.cacheKey(this)
         TextureLoader.request(
             this,
-            version,
             Settings.invertDepth(prefs),
-            Settings.depthSmoothing(prefs)
-        ) { prepared ->
-            if (isDestroyed || isFinishing) {
-                prepared.recycle()
-            } else {
-                previewView.queueEvent { previewRenderer.applyPrepared(prepared) }
+            Settings.depthSmoothing(prefs),
+            Settings.bgBlur(prefs),
+            onReady = { prepared ->
+                textureRequestPending = false
+                if (isDestroyed || isFinishing) {
+                    prepared.recycle()
+                } else if (!reconstructionReady ||
+                    prepared.info.cacheKey != expectedKey ||
+                    expectedKey != BackgroundReconstruction.cacheKey(this)
+                ) {
+                    // A newer source/settings reconstruction superseded this load.
+                    prepared.recycle()
+                } else {
+                    surfaceNeedsLayers = false
+                    previewView.queueEvent { previewRenderer.applyPrepared(prepared) }
+                }
+                if (textureReloadQueued && reconstructionReady) {
+                    textureReloadQueued = false
+                    loadPreviewTextures()
+                } else if (surfaceNeedsLayers && reconstructionReady) {
+                    // The surface came up while this request was in flight but the
+                    // layers were superseded, so they still have to be fetched.
+                    surfaceNeedsLayers = false
+                    loadPreviewTextures()
+                }
+            },
+            onError = { message ->
+                textureRequestPending = false
+                if (!isDestroyed && reconstructionReady) showPreviewError(message)
+                if (textureReloadQueued && reconstructionReady) {
+                    textureReloadQueued = false
+                    loadPreviewTextures()
+                }
             }
+        )
+    }
+
+    private fun onPreviewFirstFrame() {
+        if (isDestroyed) return
+        // Match the live wallpaper: the neutral pose is the pose the user is in when
+        // the first frame is actually presented, not the pose from when the sensor
+        // registered (possibly seconds earlier while the layers were still loading).
+        if (::previewTilt.isInitialized) previewTilt.rebase()
+        if (reconstructionReady) {
+            previewOverlay.visibility = View.GONE
+            retryReconstructionButton.visibility = View.GONE
+            previewApplyButton.isEnabled = true
         }
     }
 
@@ -547,8 +964,9 @@ class MainActivity : ComponentActivity() {
                 if (!isDestroyed) {
                     setImageButtonsEnabled(true)
                     if (ok) {
+                        lastPreviewVersion = Settings.contentVersion(prefs)
                         refreshImages()
-                        reloadPreview()
+                        invalidateConfirmation()
                     } else {
                         Toast.makeText(
                             this,
@@ -564,8 +982,9 @@ class MainActivity : ComponentActivity() {
     private fun resetImages() {
         ImageStore.reset(this)
         Settings.bumpContentVersion(prefs)
+        lastPreviewVersion = Settings.contentVersion(prefs)
         refreshImages()
-        reloadPreview()
+        invalidateConfirmation()
         Toast.makeText(this, getString(R.string.reset_done), Toast.LENGTH_SHORT).show()
     }
 
@@ -573,22 +992,6 @@ class MainActivity : ComponentActivity() {
         photoButton.isEnabled = enabled
         depthButton.isEnabled = enabled
         resetButton.isEnabled = enabled
-    }
-
-    private fun showProcessingStatus(show: Boolean) {
-        processingStatus.visibility = if (show) View.VISIBLE else View.GONE
-    }
-
-    private fun maybeRebuildBackground() {
-        if (Settings.fillMode(prefs) == Settings.FILL_ERASER) {
-            showProcessingStatus(true)
-            BackgroundFill.requestBuild(this) { success ->
-                runOnUiThread {
-                    showProcessingStatus(false)
-                    if (success) reloadPreview()
-                }
-            }
-        }
     }
 
     @Suppress("DEPRECATION")

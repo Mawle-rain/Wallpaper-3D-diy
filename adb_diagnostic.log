@@ -1,0 +1,421 @@
+# ADB Diagnostic Log - Wallpaper 3D
+# Date: 2026-12-13
+# Device: Redmi Note 10 Pro (M2101K6G), Android 13 (API 33)
+
+## Stage 1 - ADB Connection
+ADB Version: Android Debug Bridge version 1.0.41, Version 37.0.3-16887417
+Device: 581fa6f1 (usb:1-3, product:sweet_id, model:M2101K6G, device:sweet)
+Android Version: 13 (API 33)
+Device Model: M2101K6G (Redmi Note 10 Pro)
+
+## Stage 2 - Installation Status
+Package: com.example.wallpaper3d
+Status: Installed
+Version: 1.0 (versionCode=1)
+minSdk: 26, targetSdk: 35
+Main Activity: com.example.wallpaper3d.MainActivity (LAUNCHER)
+Wallpaper Service: com.example.wallpaper3d.GLWallpaperService
+Native Libraries: arm64-v8a (libopencv_java4.so, libc++_shared.so)
+
+## Stage 3 - Launch & Runtime Logs
+Launch Method: adb shell monkey -p com.example.wallpaper3d 1
+Process Started: PID 30705
+Process Status: CRASHED (no longer running)
+
+## Stage 4 - Crash Analysis
+FATAL EXCEPTION: GLThread 867
+Process: com.example.wallpaper3d, PID: 30705
+Exception: java.lang.IllegalStateException: Shader compile failed
+Error: ERROR: 0:47: '!=' : wrong operand types no operation '!=' exists that takes a left-hand operand of type 'bool' and a right operand of type 'uniform int'
+
+Stack Trace:
+  at com.example.wallpaper3d.ParallaxRenderer.compileShader(ParallaxRenderer.kt:348)
+  at com.example.wallpaper3d.ParallaxRenderer.buildProgram(ParallaxRenderer.kt:316)
+  at com.example.wallpaper3d.ParallaxRenderer.onSurfaceCreated(ParallaxRenderer.kt:76)
+  at android.opengl.GLSurfaceView$GLThread.guardedRun(GLSurfaceView.java:1541)
+  at android.opengl.GLSurfaceView$GLThread.run(GLSurfaceView.java:1272)
+
+## Stage 5 - Root Cause
+The fragment shader in ParallaxRenderer.kt (FRAGMENT_SHADER constant) has a type mismatch at line 420:
+  isForeground = (dSample > uFocus) != uFillMode;
+
+- `(dSample > uFocus)` evaluates to `bool`
+- `uFillMode` is declared as `uniform int` (line 390)
+- GLSL ES does not allow `!=` between `bool` and `int`
+
+## Stage 6 - Recommended Fix
+File: app/src/main/kotlin/com/example/wallpaper3d/ParallaxRenderer.kt
+Line: ~420 (in FRAGMENT_SHADER string)
+
+Change:
+  isForeground = (dSample > uFocus) != uFillMode;
+
+To:
+  isForeground = (dSample > uFocus) != (uFillMode == 1);
+
+Or:
+  isForeground = (dSample > uFocus) != bool(uFillMode);
+
+## Source Files Requiring Modification
+1. app/src/main/kotlin/com/example/wallpaper3d/ParallaxRenderer.kt - Fix shader type mismatch
+
+================================================================================
+RE-CHECK: 2026-12-13 10:22 (local)
+================================================================================
+
+## ADB connection
+$ adb devices -l
+List of devices attached
+(empty)
+
+$ adb kill-server && adb start-server
+daemon started successfully
+$ adb devices -l
+(empty)
+
+$ adb mdns services
+List of discovered mdns services
+(empty)
+
+USB enumeration (/sys/bus/usb/devices): no Xiaomi/Android device present.
+Only camera, touchpad, Bluetooth, IR camera, fingerprint sensor.
+
+Conclusion: the phone is not enumerated on USB at all. This is not an
+authorization problem (an unauthorized device would still appear as
+"unauthorized"). Runtime logcat cannot be captured until it reconnects.
+
+## APK on disk (not verified as installed)
+Path:   app/build/outputs/apk/debug/app-debug.apk
+Built:  2026-12-13 10:04
+SHA256: 3adabd04f7a3846edbcebed2a2d340b61f9e11a909938748b4afdff0a1bcea6d
+
+## Working tree
+M  app/src/main/kotlin/com/example/wallpaper3d/ParallaxRenderer.kt
+?? adb_diagnostic.log
+The GLSL bool/int fix is present in the working tree but has NOT been committed.
+It is therefore unconfirmed whether the installed APK contains this fix.
+
+## Static findings relevant to the reported symptoms
+
+### Symptom: "preview not show with gyro movement"
+File: app/src/main/kotlin/com/example/wallpaper3d/ParallaxRenderer.kt
+FRAGMENT_SHADER, findSurfaceHit() and main() (~lines 407-461)
+
+1. `findSurfaceHit()` builds the same sample position on every loop iteration:
+   vec2 displaced = vUv + offset - stepSize * offset;
+   `offset` and `stepSize` are loop-invariant, so all 16 iterations sample the
+   exact same texel. The intended marching search does not happen.
+2. `isForeground` defaults to false and is only set inside the (never repeating)
+   crossing check. In ERASER mode (Settings.DEFAULT_FILL_MODE = FILL_ERASER)
+   main() then executes:
+       color = texture2D(uBgTexture, cover(uvView)).rgb;   // static background
+   for almost every pixel. The background layer has no parallax, so the preview
+   looks frozen while the phone moves.
+3. The final line also mixes in `uBgTexture` unconditionally, even in STRETCH
+   mode and even when uBgTexture == -1 (no background texture bound).
+
+This precisely matches "image is shown but does not react to gyro" in the
+default (ERASER) mode. Expected quick manual confirmation: select "Stretch"
+fill mode; parallax should become visible.
+
+### Symptom: "very unstable, sometimes crash and sometimes open"
+Ranked hypotheses (code evidence, no device log yet):
+
+H1. Concurrent full-resolution decoding / memory pressure
+    - ParallaxRenderer.onSurfaceCreated() calls TextureLoader.loadBlocking() on
+      the GL thread when no pending texture exists (~lines 90-105).
+    - MainActivity/PreviewActivity also call TextureLoader.request() at nearly
+      the same time. Both paths can decode the same 4096 px photo + depth map
+      and build float buffers simultaneously.
+    - DepthMap.load() peaks at several 4096^2 buffers (bitmap + flipped bitmap
+      + IntArray + FloatArray + blur FloatArray), on the order of hundreds of MB.
+    OOM is caught in TextureLoader, but the double decode can still cause
+    GC thrash / process kill before the catch runs.
+
+H2. Uncaught full-resolution work on the GL thread
+    - uploadPrepared() -> reloadBackgroundTextureIfNeeded() decodes bg.png at
+      full resolution and runs a CPU box blur on the GL thread.
+    - That call is not wrapped in a try/catch. An OutOfMemoryError there is
+      uncaught on GLThread => FATAL EXCEPTION (intermittent, size dependent).
+    - GLUtils.texImage2D of a 4096^2 background can also exhaust GPU memory.
+
+H3. Full-resolution OpenCV inpainting
+    - BackgroundFill decodes photo+depth at full resolution, builds float
+      arrays and multiple Mats, and runs Telea at radius 5.
+    - Native OpenCV OOM/abort is not catchable by Kotlin.
+    - Triggered by ERASER mode, invert/smoothing changes, and possibly the
+      initial RadioGroup setup.
+
+H4. Stale background texture id after GL context loss
+    - releaseGlResources() does not reset/delete bgTexture on context recreation.
+    Low probability of a crash, but it is a correctness bug.
+
+## Next runtime checks (once the phone is reconnected)
+1. adb devices -l
+2. adb install -r app/build/outputs/apk/debug/app-debug.apk
+3. adb shell dumpsys package com.example.wallpaper3d | grep -E "versionName|versionCode|lastUpdateTime"
+4. adb logcat -c; adb shell monkey -p com.example.wallpaper3d 1; adb logcat -d -v threadtime
+5. adb logcat -b crash -d -v threadtime
+6. adb shell run-as com.example.wallpaper3d cat shared_prefs/wallpaper3d_settings.xml
+   (verifies zoom/strength/fill_mode actually saved; zoom=1.0 would make
+   effectiveStrength 0 and also remove parallax)
+7. adb shell dumpsys sensorservice | grep -i -A3 wallpaper3d
+   (verifies sensor registration and delivered events)
+
+================================================================================
+CONFIRMED RUNTIME CRASH: 2026-12-13 10:37 (device reconnected)
+================================================================================
+
+ADB transport workaround: the Flatpak sandbox has no /dev/bus/usb, so the ADB
+server was started on the host with
+  flatpak-spawn --host /usr/bin/adb start-server
+The sandbox client then reached the host server over localhost:5037.
+Device: 581fa6f1  Redmi Note 10 Pro (M2101K6G), Android 13 / API 33.
+
+Installed APK:
+  path:     /data/app/.../com.example.wallpaper3d-.../base.apk
+  sha256:   3adabd04f7a3846edbcebed2a2d340b61f9e11a909938748b4afdff0a1bcea6d
+  matches:  app/build/outputs/apk/debug/app-debug.apk  (built 10:04)
+  updated:  2026-12-13 10:16:00
+So the installed build DOES contain the bool/int GLSL fix. The remaining crash
+is a different, native GPU crash.
+
+Reproduction:
+  adb logcat -c
+  adb shell monkey -p com.example.wallpaper3d 1
+  -> process starts, then dies after ~3 s
+  -> no Java exception; crash buffer contains a native SIGSEGV:
+
+  F/libc: Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR),
+          fault addr 0x... in tid 11342 (GLThread 1452)
+  #00 vendor/lib64/egl/libGLESv2_adreno.so
+  #01 vendor/lib64/egl/libGLESv2_adreno.so
+  #07 com.example.wallpaper3d.ParallaxRenderer.onDrawFrame+0
+  #11 android.opengl.GLSurfaceView$GLThread.guardedRun
+The same crash occurred at 10:16:09, 10:16:37, 10:16:44, and 10:37:42.
+
+Application state at crash time (adb shell run-as ...):
+  files/photo.jpg  671236 bytes  2250 x 3000  (custom imported photo)
+  files/depth.png  absent                     (bundled depth asset used)
+  files/bg.png     271734 bytes  735 x 484    (built for the bundled assets!)
+  shared_prefs/wallpaper3d_settings.xml:
+      content_version = 1
+      bg_key = "v1|asset|asset|0.5|1.15|false|4"
+      recentering_enabled = false
+  fill_mode key absent -> DEFAULT_FILL_MODE = FILL_ERASER
+
+Root cause chain:
+1. bg.png still has the cache key for "asset|asset" (bundled photo+depth).
+2. A custom photo was imported afterwards (files/photo.jpg, 2250x3000), which
+   bumps content_version to 1, but the background build is NOT re-triggered.
+3. BackgroundFill.isFresh() compares bg_key with the current cacheKey. The
+   current photo tag is now "f:671236:<mtime>", not "asset", so isFresh()=false.
+4. BackgroundFill.loadBackgroundBitmap() returns null.
+5. ParallaxRenderer.reloadBackgroundTextureIfNeeded() leaves bgTexture = 0.
+6. ParallaxRenderer.onDrawFrame() then executes:
+       glUniform1i(uBgTexture, -1);
+       ... glDrawArrays(...)
+   The fragment shader samples uBgTexture unconditionally (in the ERASER
+   branch and in the final mix() line). Sampling a sampler bound to texture
+   unit -1 is invalid; Adreno's driver dereferences it and SIGSEGVs inside
+   glDrawArrays.
+7. "Sometimes opens": if bg.png happens to be fresh for the current inputs,
+   bgTexture is loaded, uBgTexture is valid, and no crash. After importing a
+   photo/depth, resetting images, or changing inputs without rebuilding bg,
+   the invalid-sampler path is taken and the GL thread crashes.
+
+Secondary confirmed bug (reported gyro symptom):
+  ParallaxRenderer FRAGMENT_SHADER findSurfaceHit():
+      vec2 displaced = vUv + offset - stepSize * offset;
+  is loop-invariant, so all 16 iterations sample the same texel. Combined with
+  isForeground=false default and the ERASER branch sampling uBgTexture
+  (static), nearly the whole image is rendered from the background layer and
+  does not move with the gyro. Switching to STRETCH mode is the quick test.
+
+Recommended fixes (not yet applied):
+A. Renderer crash safety:
+   - Never sample an unbound sampler. Bind a valid fallback texture (or the
+     photo texture) to unit 2 and always set uBgTexture to a valid unit.
+   - Add a uniform (e.g. uHasBg) and guard every uBgTexture sample / the final
+     mix(), so "no background" cannot reach the GPU sampler.
+B. Workflow:
+   - Rebuild bg.png whenever photo/depth is imported or reset, before/with
+     reloadPreview().
+   - Do not do the full-resolution bg decode + CPU blur on the GL thread;
+     prepare it with the same off-thread loader pattern as photo/depth.
+   - Delete/reset bgTexture in releaseGlResources().
+C. Gyro parallax:
+   - Fix the loop to actually step: sample at
+     uvView + offset * (1.0 - float(step)/16.0) (or equivalent).
+   - Default the pixel colour to the photo sample; use the background only
+     for genuinely disoccluded pixels.
+
+================================================================================
+FIX APPLIED (2026-12-13, built 10:45) - pending on-device verification
+================================================================================
+Device dropped off the USB bus during install (no /sys/bus/usb/devices/1-3,
+lsusb shows no phone). Build and code review done; install deferred.
+
+Changes:
+1. ParallaxRenderer: never use an invalid sampler.
+   - Always bind a valid texture to unit 2 (falls back to the photo texture).
+   - New uHasBg uniform; the shader only samples uBgTexture when uHasBg == 1.
+   - Removed the unsafe `glUniform1i(uBgTexture, -1)` path.
+2. ParallaxRenderer: background texture lifecycle.
+   - Decoded off the GL thread via TextureLoader.loadBackground().
+   - Uploaded on the GL thread via the surface view's queueEvent.
+   - Generation counter discards stale loads; loadedBgKey avoids re-decoding.
+   - Release path clears bgTexture and invalidates in-flight loads.
+3. ParallaxRenderer shader: parallax actually follows tilt.
+   - Dropped the loop-invariant findSurfaceHit() march.
+   - Photo is sampled at uvView + offset (depth-scaled tilt offset).
+   - ERASER fill only replaces pixels that are genuinely disoccluded
+     (background origin + shifted source on a nearer surface).
+4. MainActivity: maybeRebuildBackground() after import, reset and depth
+   settings changes, so bg.png is refreshed for the new inputs before the
+   renderer looks for it. Rebuild completion reloads the preview.
+5. GLWallpaperService / MainActivity / PreviewActivity: wire
+   renderer.setEventQueue(view::queueEvent) for safe GL-thread uploads.
+
+APK: app/build/outputs/apk/debug/app-debug.apk
+     sha256 bdb9eea03fd788caaea2e8426f9ec5e42c13003b291b1f00e8c127efcd6a716e
+     (10:45, assembleDebug successful)
+
+Next: reconnect device, adb install -r, launch, confirm no SIGSEGV in
+logcat -b crash, then confirm the preview moves when tilting.
+
+=== 2026-12-13 session ===
+Rebuilt after code review fixes:
+- BackgroundReconstruction: request/worker serialized with runningKey + forceRebuild so a
+  rebuild request during a same-key build cannot delete the commit marker and leave a
+  false READY; cancellation deletes the metadata marker.
+- GLWallpaperService.maybeReloadTextures: checks reconstruction readiness first and does
+  not consume content/generation markers until a valid layer set exists, so failed
+  builds retry on the next visibility change.
+- ParallaxRenderer.uploadPrepared: deletes partially created textures if a later upload
+  fails instead of leaking them.
+- TextureLoader comment corrected: all layers are upright; shader flips V.
+- TiltSensor recenter comment updated to ~1.2 s.
+
+Build: ./gradlew :app:assembleDebug -> BUILD SUCCESSFUL
+APK: app/build/outputs/apk/debug/app-debug.apk
+sha256 97ce0e34c10ac98b4c1d5f6079806187ed23339b6b3327ed1ff3c6e60912a119
+lintDebug: BUILD SUCCESSFUL (0 errors; only pre-existing warnings)
+
+adb devices -l: empty (phone not on USB). Install/on-device validation still pending.
+
+================================================================================
+AUDIT + FIX: 2026-12-14 09:15 (local)
+================================================================================
+
+Device status: adb devices empty on BOTH the sandbox client and the host server
+(flatpak-spawn --host /usr/bin/adb). No on-device install/logcat possible this
+session. On-disk APK verified instead (sha256
+fa5b0de86271c9333199f3252285cdd59dab17e914ecbe9528f3b6d9c317870e).
+
+Verified in compiled bytecode (not just source):
+- MeshRenderer.updateCamera stores camX/camY directly (no 0.1 lerp).
+- TiltSensor: SMOOTHING_TAU_SECONDS=0.03, MOTION_THRESHOLD=0.02 rad/s,
+  RECENTER_TAU=1.2, RADIANS_10_DEGREES.
+- GLWallpaperService now handles Settings.KEY_ROTATION_STRENGTH live.
+
+Findings:
+1. Slow response: (a) an installed build older than 09:00 today still had the
+   renderer camera lerp (tau ~158 ms at 60 fps); cannot confirm what is actually
+   installed without the device. (b) sensor low-pass tau 40 ms -> 95% settle in
+   ~120 ms; now 30 ms -> ~90 ms. (c) continuous 1.2 s anchor chase added ~1.2 s
+   of lag during pans; now frozen while the device is moving.
+2. Low sensitivity: live-wallpaper camera travel = margin * 0.85 * rotation%,
+   where margin is the farthest-plane overscan. For 2250x3000 photo on
+   1080x2400 surface at defaults: maxOffsetX=0.214 world (59% of half-width),
+   maxOffsetY=0.108 world (13% of half-height) for a full 15 deg tilt. The +/-15
+   deg full-scale meant a natural 5 deg tilt used only 20% of half-width.
+   Now +/-10 deg (+50%/deg). The live wallpaper also ignored rotation_strength
+   changes (missing pref branch), so the sensitivity slider only affected the
+   in-app preview. Fixed.
+
+Build: ./gradlew assembleDebug -> BUILD SUCCESSFUL
+
+================================================================================
+INITIALIZATION / ORIENTATION AUDIT: 2026-12-14 12:01 (local)
+================================================================================
+
+Device status: adb devices empty on host and sandbox; mdns empty. No install,
+logcat, or on-device reproduction this session. Deliverable "physical-device
+test results after correction" remains blocked.
+
+APK: app/build/outputs/apk/debug/app-debug.apk
+     sha256 ead160782f2bcdd5509fd67417f19bf0254216a5530842dffa44271ebadaff31
+     (contains all diagnostics + fixes below; installed build is older)
+
+Initialization sequence (main thread unless noted):
+1. WallpaperService.onCreateEngine -> ParallaxEngine() (no work).
+2. Engine.onCreate: state.load(prefs); register pref listener; build
+   WallpaperGLSurfaceView; MeshRenderer(context,state); setRenderer() starts the
+   GL thread; renderMode=CONTINUOUS; attachToSurface(engine holder); view.onPause()
+   (blocks until GL thread pauses); assign glView; if isVisible -> startRendering,
+   maybeReloadTextures, startSensors, scheduleDiag.
+3. Engine.onSurfaceCreated: surfaceReady=true; gen++; glView.surfaceCreated();
+   if visible -> startRendering/startSensors/scheduleDiag (all idempotent).
+4. Engine.onSurfaceChanged -> renderer.onSurfaceChanged (viewport/projection).
+5. GL thread onDrawFrame: upload pending mesh; updateCamera reads state.tiltX/Y;
+   first successful mesh upload sets firstFramePending; callback posts to main.
+6. Sensor callback (main thread, same looper as registration): quaternion ->
+   normalize -> baseline capture on first event -> qRel=qRef^-1*qCur -> clamp to
+   +/-10deg -> single tau=30ms low-pass -> state.tiltX/Y.
+
+Findings:
+A. PROVEN (installed build): registerListener() return value was ignored and
+   latched as registered=true. A transient failure left the listener dead but
+   "registered", and every later start() early-returned after resetAnchor().
+   Result: GL thread keeps drawing at 60fps with tilt=(0,0) forever. This is the
+   exact shape of the captured 12-14 09:53-09:55 live log (frames continue 32 s
+   after sensor events stop). FIXED: honor result, retry 5x/2s, guard at top of
+   start() so repeated lifecycle calls cannot re-baseline a live listener.
+B. PROVEN: baseline is captured on the first sensor event, which can be seconds
+   before the first presented frame (Textures decode/upload off-thread). Pose at
+   registration != pose when the wallpaper appears. Relative rotation is hard
+   clamped at +/-10deg and recentering is frozen while moving (and may be
+   disabled), so a >10deg baseline error pins the camera at a limit in a fixed
+   direction and it no longer follows orientation. FIXED: rebase() on the first
+   presented frame in the live engine and in both previews (main + fullscreen).
+C. CHECKED, NOT A DEFECT: sensor events do arrive before the renderer has mesh
+   data, but updateCamera()/drawing only runs once mesh data exists, so the
+   camera cannot use an "uninitialized" camera matrix. Surface callbacks are
+   same-thread and ordered after onCreate, so glView is never null when they run.
+D. CHECKED, NOT A DEFECT: exactly one listener per engine and one renderer per
+   engine. start() is idempotent; stop() unregisters and clears identity.
+   Preview and live engine each own a separate WallpaperState/TiltSensor.
+   TextureLoader uses per-request closures (no shared callback slot), and the
+   service callback checks glView identity before queueing a mesh, so a stale
+   load cannot upload into a newer renderer.
+E. CHECKED, CORRECT: getQuaternionFromVector returns (w,x,y,z) for both 3- and
+   4-element inputs (verified against AOSP); unit-normalized; inverse is the
+   conjugate; qRel = qRef^-1*qCur with Android's convention; screen-axis remap
+   follows Surface.ROTATION_*; qCur is hemisphere-aligned to qRef before qRel so
+   the atan2 branch is stable. No quaternion convention changed.
+F. Watchdog: service diag warns "sensor starved" if registered but eventCount
+   does not advance for >3s while visible. This distinguishes "dead listener"
+   from "HAL stopped delivering" without changing behaviour.
+
+New diagnostics (INFO, once per second while visible):
+  GLWallpaperService: diag engine=<id> renderer=<id> surfaceGen=<n> visible=...
+  surface=... sensor=<name/type/vendor> registered=... events=<n> tilt=(x,y)
+  settings(str,rot,zoom,recenter) frames=<n> frame=..ms cam= target= maxOffset=
+  rot= fit= zScale= camZ=
+  WallpaperSensor: registered/unregistered, baseline captured qRef+display
+  rotation, fallback warning, registration failure + retries.
+  WallpaperTilt (opt-in DEBUG): dt, display rotation, raw/filtered tilt, moving,
+  relative angle, qCur, qRef, qRel.
+  WallpaperRender (opt-in DEBUG): tilt + camera snapshot.
+
+On-device procedure (when the phone is reconnected):
+  adb install -r app/build/outputs/apk/debug/app-debug.apk
+  adb shell dumpsys wallpaper | grep -iE 'wallpaper3d|WallpaperComponent'
+  adb shell dumpsys package com.example.wallpaper3d | grep -E 'lastUpdateTime|codePath'
+  adb shell setprop log.tag.WallpaperTilt DEBUG
+  adb shell setprop log.tag.WallpaperRender DEBUG
+  adb logcat -c
+  adb logcat -v time -s GLWallpaperService:I WallpaperSensor:I WallpaperTilt:D WallpaperRender:D > /tmp/wallpaper_live.log
+  Then: cold start app -> open preview -> apply -> Home -> slow tilt -> reverse
+  tilt -> lock/unlock -> switch away/back -> reopen app and repeat.

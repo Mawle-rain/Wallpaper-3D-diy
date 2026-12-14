@@ -9,6 +9,7 @@ import android.content.SharedPreferences
  */
 class WallpaperState {
     @Volatile var strength: Int = Settings.DEFAULT_STRENGTH
+    @Volatile var rotationStrength: Int = Settings.DEFAULT_ROTATION_STRENGTH
     @Volatile var zoom: Float = Settings.DEFAULT_ZOOM
     @Volatile var focus: Float = Settings.DEFAULT_FOCUS
 
@@ -24,6 +25,7 @@ class WallpaperState {
 
     fun load(prefs: SharedPreferences) {
         strength = Settings.strength(prefs)
+        rotationStrength = Settings.rotationStrength(prefs)
         zoom = Settings.zoom(prefs)
         focus = Settings.focus(prefs)
         invertDepth = Settings.invertDepth(prefs)

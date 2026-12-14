@@ -1,11 +1,11 @@
 package com.example.wallpaper3d
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -13,16 +13,19 @@ import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicReference
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Draws one fullscreen quad. The photo is "cover"-cropped in the shader (never stretched),
- * and a small offset proportional to depth creates the parallax. The offset is clamped to
- * the zoom margin both in the shader and on the CPU.
+ * One renderer for both the in-app preview and the live wallpaper.
  *
- * The same renderer is used by the wallpaper engine and by the in-app live preview. Texture
- * reloads are prepared off the GL thread by [TextureLoader] and uploaded here on the GL
- * thread, so a large photo never stalls the render loop.
+ * The reconstructed background, foreground alpha mask and foreground depth are all
+ * uploaded together. Composite order is:
+ *
+ *   background (static clean plate)  <-  foreground (shifted by tilt)  
+ *
+ * so moving the foreground reveals reconstructed background instead of stretching
+ * the original pixels. No image decode, blur or inpainting happens here.
  */
 class ParallaxRenderer(
     context: Context,
@@ -30,29 +33,53 @@ class ParallaxRenderer(
 ) : GLSurfaceView.Renderer {
 
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var program = 0
     private var aPosition = 0
     private var uPhoto = 0
     private var uDepth = 0
+    private var uBg = 0
+    private var uMask = 0
+    private var uFgDepth = 0
     private var uZoom = 0
     private var uStrength = 0
     private var uFocus = 0
     private var uTilt = 0
+    private var uMaxShift = 0
     private var uViewAspect = 0
     private var uImageAspect = 0
     private var uFillMode = 0
-    private var uBgTexture = 0
-    private var uBgBlur = 0
+    private var uHasBg = 0
 
     private var photoTexture = 0
     private var depthTexture = 0
-    private var bgTexture = 0
+    private var backgroundTexture = 0
+    private var maskTexture = 0
+    private var fgDepthTexture = 0
 
     private var imageAspect = 1f
     private var viewAspect = 1f
+    private var texturesReady = false
 
     private val pendingTextures = AtomicReference<PreparedTextures?>(null)
+
+    @Volatile private var firstFramePending = false
+    @Volatile private var onFirstFrame: (() -> Unit)? = null
+    @Volatile private var onNeedsReload: (() -> Unit)? = null
+    @Volatile private var onRenderError: ((String) -> Unit)? = null
+
+    fun setOnFirstFrame(callback: () -> Unit) {
+        onFirstFrame = callback
+    }
+
+    fun setOnNeedsReload(callback: () -> Unit) {
+        onNeedsReload = callback
+    }
+
+    fun setOnRenderError(callback: (String) -> Unit) {
+        onRenderError = callback
+    }
 
     private val quad: FloatBuffer = ByteBuffer
         .allocateDirect(QUAD.size * Float.SIZE_BYTES)
@@ -67,41 +94,40 @@ class ParallaxRenderer(
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
-        // Depth rows are one byte per pixel and may not be 4-byte aligned.
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
 
-        // A context may be lost and recreated; release the previous GPU objects first.
         releaseGlResources()
 
-        program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        try {
+            program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Shader setup failed", t)
+            postError("The preview renderer could not start")
+            return
+        }
+
         aPosition = GLES20.glGetAttribLocation(program, "aPosition")
         uPhoto = GLES20.glGetUniformLocation(program, "uPhoto")
         uDepth = GLES20.glGetUniformLocation(program, "uDepth")
+        uBg = GLES20.glGetUniformLocation(program, "uBg")
+        uMask = GLES20.glGetUniformLocation(program, "uMask")
+        uFgDepth = GLES20.glGetUniformLocation(program, "uFgDepth")
         uZoom = GLES20.glGetUniformLocation(program, "uZoom")
         uStrength = GLES20.glGetUniformLocation(program, "uStrength")
         uFocus = GLES20.glGetUniformLocation(program, "uFocus")
         uTilt = GLES20.glGetUniformLocation(program, "uTilt")
+        uMaxShift = GLES20.glGetUniformLocation(program, "uMaxShift")
         uViewAspect = GLES20.glGetUniformLocation(program, "uViewAspect")
         uImageAspect = GLES20.glGetUniformLocation(program, "uImageAspect")
         uFillMode = GLES20.glGetUniformLocation(program, "uFillMode")
-        uBgTexture = GLES20.glGetUniformLocation(program, "uBgTexture")
-        uBgBlur = GLES20.glGetUniformLocation(program, "uBgBlur")
+        uHasBg = GLES20.glGetUniformLocation(program, "uHasBg")
 
         val pending = pendingTextures.getAndSet(null)
         if (pending != null) {
             uploadPrepared(pending)
-        } else {
-            val prefs = Settings.prefs(appContext)
-            val prepared = TextureLoader.loadBlocking(
-                appContext,
-                Settings.invertDepth(prefs),
-                Settings.depthSmoothing(prefs)
-            )
-            if (prepared != null) {
-                uploadPrepared(prepared)
-            } else {
-                Log.e(TAG, "Unable to decode the initial photo/depth pair")
-            }
+        } else if (!texturesReady) {
+            val reload = onNeedsReload
+            if (reload != null) mainHandler.post { reload() }
         }
     }
 
@@ -111,152 +137,207 @@ class ParallaxRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
-        if (program == 0 || photoTexture == 0 || depthTexture == 0) return
+        if (program == 0) return
+        // Uploads posted by the wallpaper arrive while its surface can be gone (for
+        // example while another surface covers it). A queued event then runs without a
+        // current EGL context, so the upload is deferred to this point instead: a frame
+        // is only drawn when the context is guaranteed to be current.
+        val pending = pendingTextures.getAndSet(null)
+        if (pending != null) {
+            uploadPrepared(pending)
+        }
+        if (!texturesReady) return
+        if (photoTexture == 0 || depthTexture == 0) return
 
         val zoom = state.zoom.coerceIn(Settings.MIN_ZOOM, Settings.MAX_ZOOM)
         val focus = state.focus.coerceIn(0f, 1f)
-        // CPU-side safety clamp: guarantees k * max(f, 1 - f) <= margin.
         val strength = Settings.effectiveStrength(state.strength, zoom, focus)
+        val fillMode = state.fillMode
+        val hasBg = fillMode != Settings.FILL_STRETCH &&
+            backgroundTexture != 0 &&
+            maskTexture != 0 &&
+            fgDepthTexture != 0
 
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(program)
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexture)
-        GLES20.glUniform1i(uDepth, 1)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, photoTexture)
         GLES20.glUniform1i(uPhoto, 0)
 
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTexture)
+        GLES20.glUniform1i(uDepth, 1)
+
+        // Always bind valid textures to every sampler. Sampling an unbound
+        // sampler crashes Adreno inside glDrawArrays.
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(
+            GLES20.GL_TEXTURE_2D,
+            if (backgroundTexture != 0) backgroundTexture else photoTexture
+        )
+        GLES20.glUniform1i(uBg, 2)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+        GLES20.glBindTexture(
+            GLES20.GL_TEXTURE_2D,
+            if (maskTexture != 0) maskTexture else photoTexture
+        )
+        GLES20.glUniform1i(uMask, 3)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE4)
+        GLES20.glBindTexture(
+            GLES20.GL_TEXTURE_2D,
+            if (fgDepthTexture != 0) fgDepthTexture else depthTexture
+        )
+        GLES20.glUniform1i(uFgDepth, 4)
+
         GLES20.glUniform1f(uZoom, zoom)
         GLES20.glUniform1f(uStrength, strength)
         GLES20.glUniform1f(uFocus, focus)
         GLES20.glUniform2f(uTilt, state.tiltX, state.tiltY)
+        GLES20.glUniform1f(
+            uMaxShift,
+            max(
+                0.0005f,
+                Settings.effectiveStrength(100, zoom, focus) * max(focus, 1f - focus)
+            )
+        )
         GLES20.glUniform1f(uViewAspect, viewAspect)
         GLES20.glUniform1f(uImageAspect, imageAspect)
-
-        // Set fill mode and background texture/blur.
-        val prefs = Settings.prefs(appContext)
-        val fillMode = Settings.fillMode(prefs)
         GLES20.glUniform1i(uFillMode, fillMode)
+        GLES20.glUniform1i(uHasBg, if (hasBg) 1 else 0)
 
-        val bgBlur = Settings.bgBlur(prefs)
-        GLES20.glUniform1f(uBgBlur, bgBlur.toFloat())
-
-        // Bind background texture if fill mode is ERASER and it exists.
-        if (fillMode != 0 && bgTexture != 0) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bgTexture)
-            GLES20.glUniform1i(uBgTexture, 2)
-        } else {
-            GLES20.glUniform1i(uBgTexture, -1)
-        }
         GLES20.glEnableVertexAttribArray(aPosition)
         GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 0, quad)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(aPosition)
+
+        if (firstFramePending) {
+            firstFramePending = false
+            val callback = onFirstFrame
+            if (callback != null) mainHandler.post { callback() }
+        }
     }
 
     /**
-     * Must be called on the GL thread (for example via `GLSurfaceView.queueEvent`).
-     * If the GL context is not ready yet, the prepared data is kept for `onSurfaceCreated`.
+     * Hands prepared layers to the GL thread. The upload itself happens on the next
+     * frame (or in onSurfaceCreated), where a current EGL context is guaranteed.
      */
     fun applyPrepared(prepared: PreparedTextures) {
-        if (program == 0) {
-            pendingTextures.getAndSet(prepared)?.recycle()
-            return
-        }
-        uploadPrepared(prepared)
+        pendingTextures.getAndSet(prepared)?.recycle()
+    }
+
+    /** Drops prepared layers that were never uploaded. Call from the owner's teardown. */
+    fun releasePending() {
+        pendingTextures.getAndSet(null)?.recycle()
     }
 
     private fun uploadPrepared(prepared: PreparedTextures) {
+        var newPhoto = 0
+        var newDepth = 0
+        var newBackground = 0
+        var newMask = 0
+        var newFgDepth = 0
         try {
-            val newPhoto = createPhotoTexture(prepared.photo)
-            val newDepth = createDepthTexture(prepared.depth)
-            val newAspect = prepared.photoAspect
+            newPhoto = createColorTexture(prepared.photo)
+            newDepth = createDepthTexture(prepared.depth)
+            newBackground = createColorTexture(prepared.background)
+            newMask = createLuminanceTexture(
+                prepared.mask,
+                prepared.maskWidth,
+                prepared.maskHeight
+            )
+            newFgDepth = createLuminanceTexture(
+                prepared.fgDepth,
+                prepared.maskWidth,
+                prepared.maskHeight
+            )
 
-            val oldPhoto = photoTexture
-            val oldDepth = depthTexture
+            val oldIds = intArrayOf(
+                photoTexture,
+                depthTexture,
+                backgroundTexture,
+                maskTexture,
+                fgDepthTexture
+            )
             photoTexture = newPhoto
             depthTexture = newDepth
-            imageAspect = newAspect
+            backgroundTexture = newBackground
+            maskTexture = newMask
+            fgDepthTexture = newFgDepth
+            imageAspect = prepared.photoAspect
+            texturesReady = true
+            firstFramePending = true
 
-            if (oldPhoto != 0 || oldDepth != 0) {
-                val ids = intArrayOf(oldPhoto, oldDepth)
-                GLES20.glDeleteTextures(2, ids, 0)
+            if (oldIds.any { it != 0 }) {
+                GLES20.glDeleteTextures(oldIds.size, oldIds, 0)
             }
-            // Release old bg texture if it existed and is no longer needed.
-            if (bgTexture != 0) {
-                val ids = intArrayOf(bgTexture)
-                GLES20.glDeleteTextures(1, ids, 0)
-                bgTexture = 0
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Texture upload failed", e)
         } catch (e: OutOfMemoryError) {
             Log.e(TAG, "Texture upload ran out of memory", e)
+            deletePartial(newPhoto, newDepth, newBackground, newMask, newFgDepth)
+            texturesReady = false
+            postError("Not enough GPU memory for the reconstructed layers")
+        } catch (t: Throwable) {
+            Log.e(TAG, "Texture upload failed", t)
+            deletePartial(newPhoto, newDepth, newBackground, newMask, newFgDepth)
+            texturesReady = false
+            postError("The reconstructed layers could not be uploaded")
         } finally {
             prepared.recycle()
         }
-        // Reload background texture if in ERASER mode.
-        reloadBackgroundTextureIfNeeded()
     }
 
-    /** Loads the background texture for ERASER fill mode. Must be called on GL thread. */
-    private fun reloadBackgroundTextureIfNeeded() {
-        val prefs = Settings.prefs(appContext)
-        val fillMode = Settings.fillMode(prefs)
-        if (fillMode == 0) return // STRETCH mode doesn't need background
-
-        val bgBitmap = BackgroundFill.loadBackgroundBitmap(appContext)
-        if (bgBitmap != null) {
-            val ids = IntArray(1)
-            GLES20.glGenTextures(1, ids, 0)
-            bgTexture = ids[0]
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bgTexture)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bgBitmap, 0)
-            bgBitmap.recycle()
-        }
+    private fun deletePartial(vararg ids: Int) {
+        val valid = ids.filter { it != 0 }
+        if (valid.isEmpty()) return
+        val array = valid.toIntArray()
+        GLES20.glDeleteTextures(array.size, array, 0)
     }
 
     private fun releaseGlResources() {
+        texturesReady = false
         if (program != 0) {
             GLES20.glDeleteProgram(program)
             program = 0
         }
-        if (photoTexture != 0 || depthTexture != 0) {
-            val ids = intArrayOf(photoTexture, depthTexture)
-            GLES20.glDeleteTextures(2, ids, 0)
-            photoTexture = 0
-            depthTexture = 0
+        val ids = intArrayOf(
+            photoTexture,
+            depthTexture,
+            backgroundTexture,
+            maskTexture,
+            fgDepthTexture
+        )
+        if (ids.any { it != 0 }) {
+            GLES20.glDeleteTextures(ids.size, ids, 0)
         }
+        photoTexture = 0
+        depthTexture = 0
+        backgroundTexture = 0
+        maskTexture = 0
+        fgDepthTexture = 0
     }
 
-    private fun createPhotoTexture(bitmap: Bitmap): Int {
-        val flipped = flipVertically(bitmap)
-        try {
-            val ids = IntArray(1)
-            GLES20.glGenTextures(1, ids, 0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
-            applyTextureParameters()
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, flipped, 0)
-            return ids[0]
-        } finally {
-            if (flipped !== bitmap) flipped.recycle()
-        }
+    private fun postError(message: String) {
+        val callback = onRenderError ?: return
+        mainHandler.post { callback(message) }
     }
 
-    private fun createDepthTexture(depth: DepthMap.Data): Int {
-        val pixels = ByteArray(depth.values.size)
-        for (i in depth.values.indices) {
-            pixels[i] = (depth.values[i] * 255f).roundToInt().coerceIn(0, 255).toByte()
-        }
+    private fun createColorTexture(bitmap: android.graphics.Bitmap): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        if (ids[0] == 0) error("glGenTextures failed")
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+        applyTextureParameters()
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        return ids[0]
+    }
 
+    private fun createLuminanceTexture(
+        pixels: ByteArray,
+        width: Int,
+        height: Int
+    ): Int {
         val buffer = ByteBuffer
             .allocateDirect(pixels.size)
             .order(ByteOrder.nativeOrder())
@@ -265,21 +346,30 @@ class ParallaxRenderer(
 
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
+        if (ids[0] == 0) error("glGenTextures failed")
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
         applyTextureParameters()
-        // LUMINANCE samples as (r, r, r, 1), so the shader can read .r directly.
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D,
             0,
             GLES20.GL_LUMINANCE,
-            depth.width,
-            depth.height,
+            width,
+            height,
             0,
             GLES20.GL_LUMINANCE,
             GLES20.GL_UNSIGNED_BYTE,
             buffer
         )
         return ids[0]
+    }
+
+    private fun createDepthTexture(depth: DepthMap.Data): Int {
+        val pixels = ByteArray(depth.values.size)
+        for (i in depth.values.indices) {
+            pixels[i] = (depth.values[i] * 255f).roundToInt().coerceIn(0, 255).toByte()
+        }
+        return createLuminanceTexture(pixels, depth.width, depth.height)
     }
 
     private fun applyTextureParameters() {
@@ -303,12 +393,6 @@ class ParallaxRenderer(
             GLES20.GL_TEXTURE_WRAP_T,
             GLES20.GL_CLAMP_TO_EDGE
         )
-    }
-
-    private fun flipVertically(bitmap: Bitmap): Bitmap {
-        // GL texture space has v = 0 at the bottom; Bitmap rows start at the top.
-        val matrix = Matrix().apply { postScale(1f, -1f) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, false)
     }
 
     private fun buildProgram(vertexSource: String, fragmentSource: String): Int {
@@ -380,14 +464,18 @@ class ParallaxRenderer(
 
             uniform sampler2D uPhoto;
             uniform sampler2D uDepth;
-            uniform sampler2D uBgTexture;
+            uniform sampler2D uBg;
+            uniform sampler2D uMask;
+            uniform sampler2D uFgDepth;
             uniform float uZoom;
             uniform float uStrength;
             uniform float uFocus;
+            uniform float uMaxShift;
             uniform vec2 uTilt;
             uniform float uViewAspect;
             uniform float uImageAspect;
             uniform int uFillMode;
+            uniform int uHasBg;
 
             varying vec2 vUv;
 
@@ -402,62 +490,54 @@ class ParallaxRenderer(
                 return (uv - 0.5) * scale + 0.5;
             }
 
-            // Multi-step search along the offset direction to find the nearest surface.
-            // Returns the depth value at the hit surface (or 0.5 if disoccluded).
-            float findSurfaceHit(float d0, vec2 offset, out bool isForeground) {
-                isForeground = false;
-                float d = d0;
-                // Search 16 steps, stepping backwards along the offset.
-                for (int step = 0; step < 16; step++) {
-                    // Step size: one pixel in screen space, scaled by zoom.
-                    float stepSize = 1.0 / max(uZoom, 1.0);
-                    vec2 displaced = vUv + offset - stepSize * offset;
-                    float dSample = texture2D(uDepth, cover(displaced)).r;
-                    // If depth crosses the focus value, we've hit a surface boundary.
-                    if (sign(d - uFocus) != sign(dSample - uFocus)) {
-                        // Hit is on the near side if the new depth is closer to the camera
-                        // (smaller depth value when not inverted, larger when inverted).
-                        isForeground = (dSample > uFocus) != uFillMode;  // simplified check
-                        return dSample;
-                    }
-                    d = dSample;
-                }
-                // No hit found within 16 steps -> disoccluded / inside hole band.
-                return 0.5;
+            // Bitmaps are uploaded upright (row 0 = top), while GL v = 0 is the
+            // bottom row. Flip v for every layer so all textures use one convention.
+            vec2 img(vec2 uv) {
+                vec2 c = cover(uv);
+                return vec2(c.x, 1.0 - c.y);
             }
 
             void main() {
                 float s = max(uZoom, 1.0);
                 vec2 uvView = 0.5 + (vUv - 0.5) / s;
 
-                float d0 = texture2D(uDepth, cover(uvView)).r;
-                vec2 offset = uTilt * (d0 - uFocus) * uStrength;
+                float dView = texture2D(uDepth, img(uvView)).r;
 
-                bool isForeground = false;
-                float dHit = findSurfaceHit(d0, offset, isForeground);
-
-                // Determine color based on fill mode.
-                vec3 color;
-                if (uFillMode == 0) {
-                    // STRETCH mode: always sample the photo.
-                    color = texture2D(uPhoto, cover(uvView + offset)).rgb;
-                } else {
-                    // ERASER mode: check if we hit a foreground surface.
-                    if (isForeground) {
-                        // Sample the photo at the hit position.
-                        color = texture2D(uPhoto, cover(uvView + offset)).rgb;
-                    } else {
-                        // Disoccluded: sample the background layer.
-                        color = texture2D(uBgTexture, cover(uvView)).rgb;
-                    }
+                // Use the nearest foreground depth within the maximum parallax
+                // distance so the object silhouette can move as a whole, not just
+                // its interior texture.
+                float dOffset = dView;
+                if (uFillMode != 0 && uHasBg == 1 &&
+                    abs(uTilt.x) + abs(uTilt.y) > 0.0001) {
+                    vec2 dir = normalize(uTilt);
+                    float step = max(uMaxShift, 0.0005) / 3.0;
+                    dOffset = max(dOffset,
+                        texture2D(uFgDepth, img(uvView + dir * step)).r);
+                    dOffset = max(dOffset,
+                        texture2D(uFgDepth, img(uvView - dir * step)).r);
+                    dOffset = max(dOffset,
+                        texture2D(uFgDepth, img(uvView + dir * step * 2.0)).r);
+                    dOffset = max(dOffset,
+                        texture2D(uFgDepth, img(uvView - dir * step * 2.0)).r);
+                    dOffset = max(dOffset,
+                        texture2D(uFgDepth, img(uvView + dir * step * 3.0)).r);
+                    dOffset = max(dOffset,
+                        texture2D(uFgDepth, img(uvView - dir * step * 3.0)).r);
                 }
 
-                // Feather transition over ~2 px to avoid hard seams.
-                // If partially in the hole band, blend between photo and background.
-                float holeFactor = smoothstep(0.0, 2.0, abs(dHit - 0.5));
-                color = mix(color, texture2D(uBgTexture, cover(uvView)).rgb, holeFactor);
+                vec2 offset = uTilt * (dOffset - uFocus) * uStrength;
+                vec2 sourceUv = uvView + offset;
 
-                gl_FragColor = vec4(color, 1.0);
+                vec3 foreground = texture2D(uPhoto, img(sourceUv)).rgb;
+                if (uFillMode == 0 || uHasBg == 0) {
+                    gl_FragColor = vec4(foreground, 1.0);
+                    return;
+                }
+
+                float mask = texture2D(uMask, img(sourceUv)).r;
+                float alpha = smoothstep(0.25, 0.75, mask);
+                vec3 background = texture2D(uBg, img(uvView)).rgb;
+                gl_FragColor = vec4(mix(background, foreground, alpha), 1.0);
             }
         """
     }

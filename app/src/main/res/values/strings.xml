@@ -10,16 +10,27 @@
     <string name="images_title">Images</string>
     <string name="choose_photo">Choose photo</string>
     <string name="choose_depth">Choose depth map</string>
+    <string name="confirm_generate">Confirm &amp; Generate</string>
+    <string name="confirm_prompt">Select photo and depth map, then tap Confirm &amp; Generate.</string>
+    <string name="inputs_missing_photo">Photo: missing · Depth: loaded — select a photo.</string>
+    <string name="inputs_missing_depth">Photo: loaded · Depth: missing — select a depth map.</string>
+    <string name="inputs_invalid">Selected files could not be decoded. Re-select valid images.</string>
+    <string name="inputs_ready_confirm">Photo &amp; Depth loaded — tap Confirm &amp; Generate.</string>
+    <string name="generating_scene">Generating scene… %1$d%% (%2$s)</string>
+    <string name="generating_scene_queued">Generating scene…</string>
+    <string name="scene_ready">Scene generated and ready for preview.</string>
     <string name="photo_thumb">Photo</string>
     <string name="depth_thumb">Depth</string>
     <string name="reset_images">Reset to default</string>
     <string name="invert_depth">Invert depth (darker = nearer)</string>
 
-    <string name="strength_title">Strength</string>
+    <string name="strength_title">Depth intensity</string>
+    <string name="rotation_strength_title">Rotation effect</string>
     <string name="zoom_title">Zoom</string>
     <string name="focus_title">Focus</string>
     <string name="smoothing_title">Depth smoothing</string>
-    <string name="strength_value">Strength · %1$d%%</string>
+    <string name="strength_value">Depth intensity · %1$d%%</string>
+    <string name="rotation_strength_value">Rotation effect · %1$d%%</string>
     <string name="zoom_value">Zoom · %1$.2f×</string>
     <string name="focus_value">Focus · %1$.2f</string>
     <string name="smoothing_value">Depth smoothing · %1$d px</string>
@@ -29,6 +40,7 @@
     <string name="reset_done">Using the bundled photo and depth map.</string>
 
     <string name="set_wallpaper">Set as wallpaper</string>
+    <string name="preview_apply_title">Preview &amp; apply</string>
     <string name="settings_hint">Tilt the phone to look around. Near objects move more than far ones. The edge of the photo is never exposed: strength is automatically capped to the available zoom margin. Settings apply live while the wallpaper is running.</string>
     <string name="no_wallpaper_picker">No live wallpaper picker found on this device.</string>
 
@@ -41,8 +53,19 @@
 
     <string name="close_preview">Close preview</string>
     <string name="apply_wallpaper">Apply Wallpaper</string>
-    <string name="processing_preview">Processing preview…</string>
+    <string name="processing_preview">Loading reconstructed layers…</string>
     <string name="preview_hint">Tilt your phone to explore the 3D effect. When satisfied, tap Apply Wallpaper.</string>
 
     <string name="processing_status">Building background reconstruction…</string>
+    <string name="reconstruction_queued">Preparing 3D layers…</string>
+    <string name="reconstruction_progress">Reconstructing background… %1$d%%\n%2$s</string>
+    <string name="reconstruction_loading">Layers ready. Loading the preview…</string>
+    <string name="reconstruction_loading_full">Layers ready at full resolution (%1$d×%2$d). Loading the preview…</string>
+    <string name="reconstruction_loading_reduced">Layers ready at %1$d×%2$d (reduced for memory). Loading the preview…</string>
+    <string name="reconstruction_failed">Background reconstruction failed: %1$s</string>
+    <string name="reconstruction_failed_generic">unknown error</string>
+    <string name="reconstruction_retry">Retry reconstruction</string>
+    <string name="preview_not_ready">The reconstructed layers are not ready yet. Wait for preprocessing to finish.</string>
+    <string name="preview_load_failed">The preview could not be loaded: %1$s</string>
+    <string name="retry_preview">Retry preview</string>
 </resources>

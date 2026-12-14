@@ -2,7 +2,6 @@ package com.example.wallpaper3d
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Matrix
 
 /**
  * Loads the depth map, keeps only the red channel (Depth Anything V2 uses brighter =
@@ -17,14 +16,16 @@ object DepthMap {
      * @param invert treat darker pixels as nearer instead of brighter ones.
      * @param smoothingRadius blur radius in depth-map pixels, 0..[Settings.MAX_DEPTH_SMOOTHING].
      */
-    fun load(context: Context, invert: Boolean, smoothingRadius: Int): Data? {
-        val original = ImageStore.decodeDepthBitmap(context, ImageStore.MAX_LOAD_DEPTH)
+    fun load(
+        context: Context,
+        invert: Boolean,
+        smoothingRadius: Int,
+        maxSide: Int = ImageStore.MAX_LOAD_DEPTH
+    ): Data? {
+        val original = ImageStore.decodeStoredDepthBitmap(context, maxSide)
             ?: return null
-
-        // GL texture space has v = 0 at the bottom; Bitmap rows start at the top.
-        val bitmap = flipVertically(original)
-        if (bitmap !== original) original.recycle()
-
+        // Textures stay upright: the renderer flips V in the shader for every layer.
+        val bitmap = original
         val width = bitmap.width
         val height = bitmap.height
         val pixels = IntArray(width * height)
@@ -39,11 +40,6 @@ object DepthMap {
 
         val radius = smoothingRadius.coerceIn(0, Settings.MAX_DEPTH_SMOOTHING)
         return Data(width, height, boxBlur(depth, width, height, radius, passes = 2))
-    }
-
-    private fun flipVertically(bitmap: Bitmap): Bitmap {
-        val matrix = Matrix().apply { postScale(1f, -1f) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, false)
     }
 
     /** Two separable box passes; edges are clamped so no dark/transparent border appears. */

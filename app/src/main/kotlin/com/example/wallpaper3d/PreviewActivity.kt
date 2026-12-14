@@ -5,48 +5,45 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
-import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
-import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 /**
  * Fullscreen spatial preview activity. Uses the same renderer and orientation controller
  * as the live wallpaper, so the preview accurately represents the final result.
+ *
+ * The preview is only started after the reconstruction outputs have been validated and
+ * saved. If they are missing or stale, the screen explains the problem instead of
+ * showing an unexplained black frame.
  */
 class PreviewActivity : ComponentActivity() {
 
     private lateinit var prefs: SharedPreferences
     private lateinit var previewView: GLSurfaceView
-    private lateinit var previewRenderer: ParallaxRenderer
+    private lateinit var previewRenderer: MeshRenderer
     private val previewState = WallpaperState()
     private lateinit var previewTilt: TiltSensor
     private var lastPreviewVersion = Int.MIN_VALUE
+    private var textureRequestPending = false
 
     private lateinit var applyButton: Button
     private lateinit var closeButton: ImageView
     private lateinit var processingOverlay: View
     private lateinit var processingText: TextView
-
-    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "wallpaper-preview").apply { isDaemon = true }
-    }
+    private lateinit var retryPreviewButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,16 +60,41 @@ class PreviewActivity : ComponentActivity() {
 
         val root = FrameLayout(this)
 
-        // Fullscreen GLSurfaceView preview
         previewState.load(prefs)
-        previewRenderer = ParallaxRenderer(this, previewState)
-        previewView = GLSurfaceView(this).apply {
-            setEGLContextClientVersion(2)
+        previewRenderer = MeshRenderer(this, previewState)
+        previewRenderer.setOnFirstFrame {
+            runOnUiThread {
+                if (!isDestroyed) {
+                    // Same baseline rule as the live wallpaper: the first presented frame
+                    // defines neutral, so a pose change while the layers were loading cannot
+                    // leave the camera pinned at a clamp limit.
+                    if (::previewTilt.isInitialized) previewTilt.rebase()
+                    showOverlay(false)
+                    applyButton.isEnabled = true
+                }
+            }
+        }
+        previewRenderer.setOnNeedsReload {
+            runOnUiThread { if (BackgroundReconstruction.isReady(this)) loadPreview() }
+        }
+        previewRenderer.setOnRenderError { message ->
+            runOnUiThread {
+                if (!isDestroyed) {
+                    showError(getString(R.string.preview_load_failed, message))
+                }
+            }
+        }
+
+        previewView = GLSurfaceView(this)
+        previewView.apply {
+            setEGLContextClientVersion(3) // GLES 3.0 for mesh renderer
             setEGLConfigChooser(8, 8, 8, 8, 16, 0)
             preserveEGLContextOnPause = true
             setRenderer(previewRenderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-            setBackgroundColor(Color.BLACK)
+            // An opaque view background makes MIUI composite this layer over the GL
+            // surface (solid black). Keep it transparent; shader output is opaque.
+            setBackgroundColor(Color.TRANSPARENT)
             contentDescription = getString(R.string.preview_title)
         }
         root.addView(previewView, FrameLayout.LayoutParams(
@@ -80,9 +102,9 @@ class PreviewActivity : ComponentActivity() {
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
 
-        // Processing overlay (shown during texture reload)
+        // Processing / error overlay (covers the GL surface while loading).
         processingOverlay = View(this).apply {
-            setBackgroundColor(Color.argb(200, 0, 0, 0))
+            setBackgroundColor(Color.argb(255, 0, 0, 0))
             visibility = View.GONE
         }
         root.addView(processingOverlay, FrameLayout.LayoutParams(
@@ -95,15 +117,39 @@ class PreviewActivity : ComponentActivity() {
             textSize = 18f
             setTextColor(Color.WHITE)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.25f)
+            setPadding(dp(28), 0, dp(28), 0)
             visibility = View.GONE
         }
         val textParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply { gravity = android.view.Gravity.CENTER }
+        ).apply { gravity = Gravity.CENTER }
         root.addView(processingText, textParams)
 
-        // Close button (top-left)
+        retryPreviewButton = Button(this).apply {
+            text = getString(R.string.retry_preview)
+            textSize = 15f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(Color.rgb(79, 179, 165))
+            visibility = View.GONE
+            setOnClickListener {
+                if (BackgroundReconstruction.isReady(this@PreviewActivity)) {
+                    loadPreview()
+                } else {
+                    showError(getString(R.string.preview_not_ready))
+                }
+            }
+        }
+        val retryParams = FrameLayout.LayoutParams(dp(220), dp(52)).apply {
+            gravity = Gravity.CENTER
+            topMargin = dp(96)
+        }
+        root.addView(retryPreviewButton, retryParams)
+
+        // Close button (top-left), above the overlay.
         closeButton = ImageView(this).apply {
             setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
             setColorFilter(Color.WHITE)
@@ -114,23 +160,24 @@ class PreviewActivity : ComponentActivity() {
         val closeParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply { gravity = android.view.Gravity.TOP or android.view.Gravity.START }
+        ).apply { gravity = Gravity.TOP or Gravity.START }
         root.addView(closeButton, closeParams)
 
-        // Apply button (bottom-center)
+        // Apply button (bottom-center). Disabled until the first frame is rendered.
         applyButton = Button(this).apply {
             text = getString(R.string.apply_wallpaper)
             textSize = 16f
             isAllCaps = false
             setTextColor(Color.WHITE)
             backgroundTintList = ColorStateList.valueOf(Color.rgb(79, 179, 165))
+            isEnabled = false
             setOnClickListener { openLiveWallpaperPicker() }
         }
         val applyParams = FrameLayout.LayoutParams(
             dp(280),
             dp(56)
         ).apply {
-            gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             bottomMargin = dp(60)
         }
         root.addView(applyButton, applyParams)
@@ -147,7 +194,7 @@ class PreviewActivity : ComponentActivity() {
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
-            gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             bottomMargin = dp(130)
         }
         root.addView(hintText, hintParams)
@@ -157,15 +204,23 @@ class PreviewActivity : ComponentActivity() {
         previewTilt = TiltSensor(this, previewState)
 
         lastPreviewVersion = Settings.contentVersion(prefs)
-        reloadPreview()
+        if (BackgroundReconstruction.isReady(this)) {
+            loadPreview()
+        } else {
+            showError(getString(R.string.preview_not_ready))
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        // Reload settings from prefs in case they were changed in MainActivity
+        // while this activity was in the background.
+        previewState.load(prefs)
         previewTilt.start()
         previewView.onResume()
         if (Settings.contentVersion(prefs) != lastPreviewVersion) {
-            reloadPreview()
+            lastPreviewVersion = Settings.contentVersion(prefs)
+            if (BackgroundReconstruction.isReady(this)) loadPreview()
         }
     }
 
@@ -176,34 +231,68 @@ class PreviewActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun reloadPreview() {
-        val version = Settings.contentVersion(prefs)
-        lastPreviewVersion = version
-        showProcessing(true)
+    private fun loadPreview() {
+        if (textureRequestPending) return
+        if (!BackgroundReconstruction.isReady(this)) {
+            showError(getString(R.string.preview_not_ready))
+            return
+        }
+        textureRequestPending = true
+        applyButton.isEnabled = false
+        showOverlay(true, getString(R.string.processing_preview))
+
+        val expectedKey = BackgroundReconstruction.cacheKey(this)
         TextureLoader.request(
             this,
-            version,
             Settings.invertDepth(prefs),
-            Settings.depthSmoothing(prefs)
-        ) { prepared ->
-            if (isDestroyed || isFinishing) {
-                prepared.recycle()
-                runOnUiThread { showProcessing(false) }
-            } else {
-                previewView.queueEvent { previewRenderer.applyPrepared(prepared) }
-                runOnUiThread { showProcessing(false) }
+            Settings.depthSmoothing(prefs),
+            Settings.bgBlur(prefs),
+            onReady = { prepared ->
+                textureRequestPending = false
+                if (isDestroyed || isFinishing) {
+                    prepared.recycle()
+                } else if (prepared.info.cacheKey != expectedKey ||
+                    expectedKey != BackgroundReconstruction.cacheKey(this)
+                ) {
+                    prepared.recycle()
+                    if (BackgroundReconstruction.isReady(this)) {
+                        loadPreview()
+                    } else {
+                        showError(getString(R.string.preview_not_ready))
+                    }
+                } else {
+                    previewView.queueEvent { previewRenderer.applyPrepared(prepared) }
+                }
+            },
+            onError = { message ->
+                textureRequestPending = false
+                if (!isDestroyed) {
+                    showError(getString(R.string.preview_load_failed, message))
+                }
             }
-        }
+        )
     }
 
-    private fun showProcessing(show: Boolean) {
+    private fun showOverlay(show: Boolean, message: String = "") {
         val visibility = if (show) View.VISIBLE else View.GONE
         processingOverlay.visibility = visibility
         processingText.visibility = visibility
+        if (show) {
+            processingText.text = message
+            retryPreviewButton.visibility = View.GONE
+        }
+    }
+
+    private fun showError(message: String) {
+        textureRequestPending = false
+        applyButton.isEnabled = false
+        processingOverlay.visibility = View.VISIBLE
+        processingText.text = message
+        processingText.visibility = View.VISIBLE
+        retryPreviewButton.visibility = View.VISIBLE
     }
 
     private fun openLiveWallpaperPicker() {

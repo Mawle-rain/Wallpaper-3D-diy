@@ -12,6 +12,7 @@ object Settings {
     const val PREFS_NAME = "wallpaper3d_settings"
 
     const val KEY_STRENGTH = "strength"
+    const val KEY_ROTATION_STRENGTH = "rotation_strength"
     const val KEY_ZOOM = "zoom"
     const val KEY_FOCUS = "focus"
     const val KEY_INVERT_DEPTH = "invert_depth"
@@ -19,10 +20,13 @@ object Settings {
     const val KEY_CONTENT_VERSION = "content_version"
     const val KEY_FILL_MODE = "fill_mode"
     const val KEY_BG_BLUR = "bg_blur"
-    const val KEY_BG_KEY = "bg_key"
+    const val KEY_RECON_KEY = "reconstruction_key"
+    const val KEY_RECON_GENERATION = "reconstruction_generation"
+    const val KEY_CONFIRMED_KEY = "confirmed_cache_key"
 
     /** Slider value 0..100. */
     const val DEFAULT_STRENGTH = 65
+    const val DEFAULT_ROTATION_STRENGTH = 65
     const val DEFAULT_ZOOM = 1.15f
     const val DEFAULT_FOCUS = 0.5f
 
@@ -53,6 +57,9 @@ object Settings {
     fun strength(prefs: SharedPreferences): Int =
         prefs.getInt(KEY_STRENGTH, DEFAULT_STRENGTH).coerceIn(0, 100)
 
+    fun rotationStrength(prefs: SharedPreferences): Int =
+        prefs.getInt(KEY_ROTATION_STRENGTH, DEFAULT_ROTATION_STRENGTH).coerceIn(0, 100)
+
     fun zoom(prefs: SharedPreferences): Float =
         prefs.getFloat(KEY_ZOOM, DEFAULT_ZOOM).coerceIn(MIN_ZOOM, MAX_ZOOM)
 
@@ -76,6 +83,15 @@ object Settings {
     fun recenteringEnabled(prefs: SharedPreferences): Boolean =
         prefs.getBoolean(KEY_RECENTERING_ENABLED, DEFAULT_RECENTERING_ENABLED)
 
+    fun confirmedKey(prefs: SharedPreferences): String? =
+        prefs.getString(KEY_CONFIRMED_KEY, null)
+
+    fun setConfirmedKey(prefs: SharedPreferences, key: String?) {
+        prefs.edit().apply {
+            if (key == null) remove(KEY_CONFIRMED_KEY) else putString(KEY_CONFIRMED_KEY, key)
+        }.apply()
+    }
+
     fun setRecenteredEnabled(prefs: SharedPreferences, enabled: Boolean) {
         if (recenteringEnabled(prefs) == enabled) return
         prefs.edit().putBoolean(KEY_RECENTERING_ENABLED, enabled).apply()
@@ -84,10 +100,9 @@ object Settings {
     fun setFillMode(prefs: SharedPreferences, mode: Int) {
         val clamped = if (mode == FILL_ERASER) FILL_ERASER else FILL_STRETCH
         if (fillMode(prefs) == clamped) return
-        prefs.edit()
-            .putInt(KEY_FILL_MODE, clamped)
-            .putInt(KEY_CONTENT_VERSION, contentVersion(prefs) + 1)
-            .apply()
+        // Fill mode only changes how the shader composites existing layers, so it must
+        // not invalidate the reconstruction or reload textures.
+        prefs.edit().putInt(KEY_FILL_MODE, clamped).apply()
     }
 
     /** The background texture is rebuilt with the new blur, so bump the version. */

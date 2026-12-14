@@ -31,6 +31,14 @@ object ImageStore {
     private const val DEPTH_FILE = "depth.png"
     private const val BG_FILE = "bg.png"
 
+    const val RECON_BG_FILE = "recon_bg.jpg"
+    const val RECON_MASK_FILE = "recon_fg_mask.png"
+    const val RECON_DEPTH_FILE = "recon_fg_depth.png"
+    const val RECON_BG_DEPTH_FILE = "recon_bg_depth.png"
+    const val RECON_META_FILE = "recon.json"
+    const val RECON_FG_MESH_FILE = "recon_fg_mesh.mesh"
+    const val RECON_BG_MESH_FILE = "recon_bg_mesh.mesh"
+
     const val MAX_IMPORT_PHOTO = 4096
     const val MAX_IMPORT_DEPTH = 4096
 
@@ -46,6 +54,27 @@ object ImageStore {
 
     fun bgFile(context: Context): File = File(context.filesDir, BG_FILE)
 
+    fun reconstructionBackgroundFile(context: Context): File =
+        File(context.filesDir, RECON_BG_FILE)
+
+    fun reconstructionMaskFile(context: Context): File =
+        File(context.filesDir, RECON_MASK_FILE)
+
+    fun reconstructionDepthFile(context: Context): File =
+        File(context.filesDir, RECON_DEPTH_FILE)
+
+    fun reconstructionBgDepthFile(context: Context): File =
+        File(context.filesDir, RECON_BG_DEPTH_FILE)
+
+    fun reconstructionMetadataFile(context: Context): File =
+        File(context.filesDir, RECON_META_FILE)
+
+    fun reconstructionFgMeshFile(context: Context): File =
+        File(context.filesDir, RECON_FG_MESH_FILE)
+
+    fun reconstructionBgMeshFile(context: Context): File =
+        File(context.filesDir, RECON_BG_MESH_FILE)
+
     fun hasCustomPhoto(context: Context): Boolean = photoFile(context).isFile
 
     fun hasCustomDepth(context: Context): Boolean = depthFile(context).isFile
@@ -55,9 +84,32 @@ object ImageStore {
         photoFile(context).delete()
         depthFile(context).delete()
         bgFile(context).delete()
-        File(context.filesDir, "$PHOTO_FILE.tmp").delete()
-        File(context.filesDir, "$DEPTH_FILE.tmp").delete()
-        File(context.filesDir, "$BG_FILE.tmp").delete()
+        deleteReconstruction(context)
+    }
+
+    /** Removes every reconstruction output so stale layers can never be reused. */
+    fun deleteReconstruction(context: Context) {
+        for (name in listOf(
+            RECON_BG_FILE,
+            RECON_MASK_FILE,
+            RECON_DEPTH_FILE,
+            RECON_BG_DEPTH_FILE,
+            RECON_META_FILE,
+            RECON_FG_MESH_FILE,
+            RECON_BG_MESH_FILE,
+            "$RECON_BG_FILE.tmp",
+            "$RECON_MASK_FILE.tmp",
+            "$RECON_DEPTH_FILE.tmp",
+            "$RECON_BG_DEPTH_FILE.tmp",
+            "$RECON_META_FILE.tmp",
+            "$RECON_FG_MESH_FILE.tmp",
+            "$RECON_BG_MESH_FILE.tmp",
+            "$PHOTO_FILE.tmp",
+            "$DEPTH_FILE.tmp",
+            "$BG_FILE.tmp"
+        )) {
+            File(context.filesDir, name).delete()
+        }
     }
 
     /**
@@ -134,11 +186,73 @@ object ImageStore {
         return decodeAsset(context, ASSET_DEPTH, maxSide)
     }
 
-    /** The precomputed diffusion background. Generated files carry no EXIF. */
-    fun decodeBackgroundBitmap(context: Context, maxSide: Int): Bitmap? {
-        val file = bgFile(context)
+    /**
+     * Strict variants used by preprocessing and texture loading: never silently swaps in
+     * the bundled asset when the user's own file fails to decode. The cache key and the
+     * metadata describe the stored file, so a fallback image must not be presented as it.
+     */
+    fun decodeStoredPhotoBitmap(context: Context, maxSide: Int): Bitmap? {
+        val file = photoFile(context)
+        return if (file.isFile) {
+            decodeFile(file, maxSide, applyExif = true)
+        } else {
+            decodeAsset(context, ASSET_PHOTO, maxSide)
+        }
+    }
+
+    fun decodeStoredDepthBitmap(context: Context, maxSide: Int): Bitmap? {
+        val file = depthFile(context)
+        return if (file.isFile) {
+            decodeFile(file, maxSide, applyExif = true)
+        } else {
+            decodeAsset(context, ASSET_DEPTH, maxSide)
+        }
+    }
+
+    /** Reconstructed clean-plate background produced by the preprocessing stage. */
+    fun decodeReconstructionBackground(context: Context, maxSide: Int): Bitmap? {
+        val file = reconstructionBackgroundFile(context)
         if (!file.isFile) return null
         return decodeFile(file, maxSide, applyExif = false)
+    }
+
+    /** Feathered foreground alpha mask (stored as a grayscale RGB image). */
+    fun decodeReconstructionMask(context: Context, maxSide: Int): Bitmap? {
+        val file = reconstructionMaskFile(context)
+        if (!file.isFile) return null
+        return decodeFile(file, maxSide, applyExif = false)
+    }
+
+    /** Depth values restricted to the foreground, used for the parallax band search. */
+    fun decodeReconstructionDepth(context: Context, maxSide: Int): Bitmap? {
+        val file = reconstructionDepthFile(context)
+        if (!file.isFile) return null
+        return decodeFile(file, maxSide, applyExif = false)
+    }
+
+    /** Reconstructed background depth for hole regions. */
+    fun decodeReconstructionBgDepth(context: Context, maxSide: Int): Bitmap? {
+        val file = reconstructionBgDepthFile(context)
+        if (!file.isFile) return null
+        return decodeFile(file, maxSide, applyExif = false)
+    }
+
+    /** Original photo bounds without decoding its pixels. */
+    fun photoBounds(context: Context): Pair<Int, Int>? {
+        val file = photoFile(context)
+        if (file.isFile) {
+            readBounds { file.inputStream() }?.let { return it }
+        }
+        return readBounds { context.assets.open(ASSET_PHOTO) }
+    }
+
+    /** Original depth map bounds without decoding its pixels. */
+    fun depthBounds(context: Context): Pair<Int, Int>? {
+        val file = depthFile(context)
+        if (file.isFile) {
+            readBounds { file.inputStream() }?.let { return it }
+        }
+        return readBounds { context.assets.open(ASSET_DEPTH) }
     }
 
     fun loadPhotoThumbnail(context: Context): Bitmap? =
@@ -246,7 +360,12 @@ object ImageStore {
 
         var sample = 1
         val longSide = max(bounds.outWidth, bounds.outHeight)
-        while (longSide / (sample * 2) > maxSide / 2) {
+        // Only subsample when the source is substantially larger than the limit.
+        // Avoids throwing away half the resolution when the request is a few pixels
+        // below the source size (for example the 735 px bundled photo decoded for a
+        // 732 px reconstruction attempt).
+        val sampleLimit = maxSide + maxSide / 4
+        while (longSide / sample > sampleLimit) {
             sample *= 2
         }
 
